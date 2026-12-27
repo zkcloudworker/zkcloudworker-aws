@@ -1,4 +1,8 @@
-import { RateLimiterMemory, RateLimiterDynamo } from "rate-limiter-flexible";
+import {
+  RateLimiterMemory,
+  RateLimiterDynamo,
+  RateLimiterRes,
+} from "rate-limiter-flexible";
 import { DynamoDB } from "@aws-sdk/client-dynamodb";
 import { BLOCKED_IPS, BLOCKED_DURATION } from "./blocked-ip.js";
 
@@ -37,20 +41,28 @@ export async function initializeDynamoRateLimiter(params: {
   }
   if (limiters[name]) return;
   const dynamoClient = new DynamoDB({});
-  const rateLimiter = new RateLimiterDynamo({
-    storeClient: dynamoClient,
-    dynamoTableOpts: {
-      readCapacityUnits: 30, // default is 25
-      writeCapacityUnits: 30, // default is 25
+  const rateLimiter = new RateLimiterDynamo(
+    {
+      storeClient: dynamoClient,
+      dynamoTableOpts: {
+        readCapacityUnits: 30, // default is 25
+        writeCapacityUnits: 30, // default is 25
+      },
+      points,
+      duration,
+      tableCreated: true,
+      ttlSet: true,
+      tableName,
+      keyPrefix: name,
+      inMemoryBlockOnConsumed: points + 10,
+      inMemoryBlockDuration: 120,
     },
-    points,
-    duration,
-    tableCreated: true,
-    tableName,
-    keyPrefix: name,
-    inMemoryBlockOnConsumed: points + 10,
-    inMemoryBlockDuration: 120,
-  });
+    (err?: Error) => {
+      if (err) {
+        console.error(`RateLimiterDynamo init error for ${name}:`, err);
+      }
+    }
+  );
   limiters[name] = rateLimiter;
   console.log(`Dynamo Rate limit initialized for ${name}`);
 }
@@ -73,6 +85,19 @@ export async function rateLimit(params: {
     await rateLimiter.consume(key, points);
     return false;
   } catch (error) {
+    const isRateLimitRejection =
+      error instanceof RateLimiterRes ||
+      (typeof error === "object" &&
+        error !== null &&
+        "msBeforeNext" in error &&
+        "consumedPoints" in error);
+    if (!isRateLimitRejection) {
+      console.error(
+        `Rate limiter operational error for ${name} : ${key}`,
+        error
+      );
+      return true;
+    }
     if (limited[key] === undefined || limited[key] < Date.now()) {
       limited[key] = Date.now() + 1000 * 60 * 60;
       if (name !== "getBlocksInfo")

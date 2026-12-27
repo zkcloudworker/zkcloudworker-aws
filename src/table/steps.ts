@@ -114,17 +114,27 @@ export class Steps extends Table<StepsData> {
           )}, updateExpression: ${updateExpression}, conditionExpression: ${conditionExpression}`
         );
 
+      // HIGH-2: Pass rethrowOnError=true so ConditionalCheckFailedException propagates to the catch block
       const updateResult = await this.updateData(
         key,
         names,
         values,
         updateExpression,
-        conditionExpression
+        conditionExpression,
+        "ALL_NEW",
+        true
       );
       if (attempts !== undefined && status === "created")
         console.log(`updateData result: ${updateResult}`);
       return updateResult;
     } catch (e) {
+      if (
+        requiredStatus !== undefined &&
+        (e as any)?.name === "ConditionalCheckFailedException"
+      ) {
+        // Conditional transition failed (e.g. step already started/used); do NOT overwrite live status with failed
+        return undefined;
+      }
       console.error(`Steps.updateStatus error:`, e);
       try {
         return await this.updateData(

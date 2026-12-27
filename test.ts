@@ -1,4 +1,4 @@
-import type { Handler, Context, Callback } from "aws-lambda";
+import type { Context } from "aws-lambda";
 //import { listFiles } from "./src/storage/files";
 //import fs from "fs/promises";
 //import os from "os";
@@ -7,11 +7,7 @@ import type { Handler, Context, Callback } from "aws-lambda";
 
 //const TRANSACTIONS_TABLE = process.env.TRANSACTIONS_TABLE!;
 
-export const cloud: Handler = async (
-  event: any,
-  context: Context,
-  callback: Callback
-) => {
+export const cloud = async (event: any, context: Context) => {
   try {
     console.time("test");
     console.error("test event");

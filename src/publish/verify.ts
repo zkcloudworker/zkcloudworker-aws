@@ -8,8 +8,15 @@ export async function publishVerification(params: {
   metadata: VerificationAnswer;
   developer: string;
   repo: string;
+  id?: string;
+  jobId?: string;
 }): Promise<void> {
-  const { chain, metadata, developer, repo, account } = params;
-  await publishVerificationNats(params);
+  await publishVerificationNats({
+    chain: params.chain,
+    account: params.account,
+    metadata: params.metadata,
+    developer: params.developer,
+    repo: params.repo,
+  });
   await publishVerificationAlgolia(params);
 }

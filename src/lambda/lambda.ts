@@ -2,59 +2,82 @@ import {
   LambdaClient,
   InvokeCommand,
   InvokeCommandInput,
-  UpdateFunctionConfigurationCommand,
-  UpdateFunctionConfigurationCommandInput,
 } from "@aws-sdk/client-lambda";
+
+// H3 + CRITICAL-4(b) + CRITICAL-5: Capture singleton LambdaClient, bound send, and intrinsics at module load
+// before any untrusted agent can monkey-patch prototypes or externalized @aws-sdk/client-lambda.
+const savedJsonParse = JSON.parse;
+const savedBufferFrom = Buffer.from.bind(Buffer);
+const textDecoderInstance = new TextDecoder("utf-8");
+const savedTextDecode = TextDecoder.prototype.decode.bind(textDecoderInstance);
+const savedAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+const sharedLambdaClient = new LambdaClient();
+const savedClientSend = sharedLambdaClient.send.bind(sharedLambdaClient);
+
+function lambdaFunctionName(name: string): string {
+  const stage = process.env.STAGE || "dev";
+  return `zkcloudworker-${stage}-${name}`;
+}
 
 export async function callLambda(
   name: string,
   payload: any,
   attempt: number = 0
-) {
-  // TODO: Check user balance before calling lambda
+): Promise<boolean> {
   try {
-    //console.log("Lambda call:", name);
     if (attempt > 0) console.log("Attempt:", attempt);
-    const client = new LambdaClient();
 
     const params: InvokeCommandInput = {
-      FunctionName: "zkcloudworker-dev-" + name, // the lambda function we are going to invoke
+      FunctionName: lambdaFunctionName(name),
       InvocationType: "Event",
       Payload: payload,
     } as InvokeCommandInput;
     const command = new InvokeCommand(params);
-    const result = await client.send(command);
-    //console.log("Lambda call result", result);
+    const result = await savedClientSend(command);
     console.log("Lambda call:", name, "id:", result.$metadata.requestId);
     if (
       result.FunctionError ||
       result.StatusCode !== 202 ||
       result.$metadata.requestId === undefined
-    )
+    ) {
       console.error("Lambda call error:", result);
+      return false;
+    }
     if (attempt > 0) console.log("Lambda call result:", result);
     await sleep(500);
+    return true;
   } catch (error: any) {
-    console.error("Error: Lambda call", error);
+    console.error("Error: Lambda call", name, error);
+    return false;
   }
 }
 
-export async function forceRestartLambda() {
+export async function callLambdaSync<T = any>(
+  name: string,
+  payload: string,
+  timeoutMs: number = 26_000
+): Promise<T | undefined> {
   try {
-    const functionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
-    console.error("Lambda force restart:", functionName);
-    const client = new LambdaClient();
-
     const params: InvokeCommandInput = {
-      FunctionName: functionName,
-      Description: `forced restart ${new Date().toLocaleString()}`,
-    } as UpdateFunctionConfigurationCommandInput;
-    const command = new UpdateFunctionConfigurationCommand(params);
-    const result = await client.send(command);
-    console.log("Lambda force restart call result", result.$metadata);
-    await sleep(500);
+      FunctionName: lambdaFunctionName(name),
+      InvocationType: "RequestResponse",
+      Payload: savedBufferFrom(payload, "utf8"),
+    };
+    const command = new InvokeCommand(params);
+    const result = await savedClientSend(command, {
+      abortSignal: savedAbortTimeout(timeoutMs),
+    });
+    console.log("Lambda sync call:", name, "id:", result.$metadata.requestId);
+    if (result.FunctionError) {
+      console.error("Lambda sync call FunctionError:", result.FunctionError);
+      return undefined;
+    }
+    if (!result.Payload) return undefined;
+    const text = savedTextDecode(result.Payload);
+    return savedJsonParse(text) as T;
   } catch (error: any) {
-    console.error("Error: Lambda call", error);
+    console.error("Error: callLambdaSync", name, error?.message ?? error);
+    return undefined;
   }
 }
 

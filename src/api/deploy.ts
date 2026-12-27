@@ -2,37 +2,75 @@ import {
   listFiles,
   moveZip,
   createFolders,
+  assertValidDeveloper,
+  assertValidRepo,
+  assertValidVersion,
+  assertValidSafeId,
+  assertPathInside,
   isExist,
 } from "../storage/files.js";
-import { unzip } from "../storage/zip.js";
+import { MAX_ZIP_COMPRESSED_BYTES, unzip } from "../storage/zip.js";
 import { install } from "../storage/install.js";
-import fs from "fs/promises";
+import { S3File } from "../storage/s3.js";
+import { checkAllInstalledO1jsVersions } from "./worker.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Jobs } from "../table/jobs.js";
-import { Workers } from "../table/workers.js";
+import {
+  isDeveloperNamespaceOwnedByOther,
+  Workers,
+} from "../table/workers.js";
 import { Deployments } from "../table/deployments.js";
 import { Memory, sleep } from "@silvana-one/prover";
-import { charge } from "../table/balance.js";
+import { callLambdaSync } from "../lambda/lambda.js";
+import { SupportedChain } from "./chain.js";
 
 const { BUCKET } = process.env;
 const WORKERS_TABLE = process.env.WORKERS_TABLE!;
 const DEPLOYMENTS_TABLE = process.env.DEPLOYMENTS_TABLE!;
+
+export function getActiveVersionConflictError(
+  existingVersion: string | undefined,
+  requestedVersion: string
+): string | undefined {
+  if (existingVersion !== undefined && existingVersion === requestedVersion) {
+    return `error: version ${requestedVersion} is already deployed; raise the version in package.json`;
+  }
+  return undefined;
+}
+
+export async function promoteStagedVersionDir(params: {
+  repoDir: string;
+  stagingDir: string;
+  versionDir: string;
+}): Promise<void> {
+  const safeStaging = assertPathInside(params.repoDir, params.stagingDir);
+  const safeVersion = assertPathInside(params.repoDir, params.versionDir);
+  if (await isExist(safeVersion)) {
+    await fs.rm(safeVersion, { recursive: true, force: true });
+  }
+  await fs.rename(safeStaging, safeVersion);
+}
+
 export async function deploy(params: {
   developer: string;
   repo: string;
   id: string;
   jobId: string;
   args: string;
+  chain?: SupportedChain;
+  brokerToken?: string;
 }): Promise<boolean> {
   console.time("deployed");
-  //console.log("deploy", params);
-  const { developer, repo, id, jobId, args } = params;
+  const { developer, repo, id, jobId, args, chain, brokerToken } = params;
   const {
     packageManager = "yarn",
     version,
     size,
     protect,
     build,
-    env,
+    droppedEnvKeys,
   } = JSON.parse(args);
   console.log("deploy", {
     developer,
@@ -43,29 +81,90 @@ export async function deploy(params: {
     protect,
     build,
   });
+  if (Array.isArray(droppedEnvKeys) && droppedEnvKeys.length > 0) {
+    console.warn(
+      "WARNING: Dropped reserved host/runtime .env keys during deploy:",
+      droppedEnvKeys
+    );
+  }
   const timeStarted = Date.now();
 
   Memory.info("start");
   const JobsTable = new Jobs(process.env.JOBS_TABLE!);
   const workersTable = new Workers(WORKERS_TABLE);
+  let localBuildRoot: string | undefined;
+  let stagingDir: string | undefined;
+
   try {
-    const existingWorker = await workersTable.get({
-      developer,
-      repo,
-    });
-    if (existingWorker !== undefined && existingWorker.protected === true) {
-      console.log("Existing worker is protected", existingWorker);
-      console.error("Worker already exists and is protected", {
-        developer,
-        repo,
-        version,
+    const safeDeveloper = assertValidDeveloper(developer);
+    const safeRepo = assertValidRepo(repo);
+    const safeVersion = assertValidVersion(version);
+    const safeJobId = assertValidSafeId(jobId, "jobId");
+
+    if (
+      await isDeveloperNamespaceOwnedByOther({
+        developer: safeDeveloper,
+        id,
+        workersTable,
+      })
+    ) {
+      const msg = "Developer namespace belongs to another owner";
+      console.error(msg, { developer: safeDeveloper, repo: safeRepo });
+      await JobsTable.updateStatus({
+        id,
+        jobId,
+        status: "failed",
+        result: msg,
+        billedDuration: 0,
       });
+      Memory.info("deploy error");
+      console.timeEnd("deployed");
+      await sleep(1000);
+      return false;
+    }
+
+    const existingWorker = await workersTable.get({
+      developer: safeDeveloper,
+      repo: safeRepo,
+    });
+    if (
+      existingWorker !== undefined &&
+      (existingWorker.protected === true || existingWorker.id !== id)
+    ) {
+      console.error(
+        "Worker already exists and is protected or owned by another user",
+        {
+          developer: safeDeveloper,
+          repo: safeRepo,
+          version: safeVersion,
+        }
+      );
       await JobsTable.updateStatus({
         id,
         jobId: jobId,
         status: "failed",
         result: "Worker already exists and is protected",
-        billedDuration: Date.now() - timeStarted,
+        billedDuration: 0,
+      });
+      Memory.info("deploy error");
+      console.timeEnd("deployed");
+      await sleep(1000);
+      return false;
+    }
+
+    // P3: Refuse re-deploying the active version
+    const versionConflict = getActiveVersionConflictError(
+      existingWorker?.version,
+      safeVersion
+    );
+    if (versionConflict !== undefined) {
+      console.error(versionConflict, { developer: safeDeveloper, repo: safeRepo });
+      await JobsTable.updateStatus({
+        id,
+        jobId,
+        status: "failed",
+        result: versionConflict,
+        billedDuration: 0,
       });
       Memory.info("deploy error");
       console.timeEnd("deployed");
@@ -76,89 +175,203 @@ export async function deploy(params: {
     if (BUCKET === undefined) throw new Error("BUCKET is undefined");
 
     const workersDirRoot = "/mnt/efs/worker";
-    const developerDir = workersDirRoot + "/" + developer;
-    const repoDir = developerDir + "/" + repo;
-    const versionStr = version.replaceAll(".", "_");
-    const versionDir = repoDir + "/" + versionStr;
-    const distDir = versionDir + "/dist";
-    await createFolders([developerDir, repoDir, versionDir]);
-    const filename = repo + "." + version + ".zip";
+    const developerDir = assertPathInside(
+      workersDirRoot,
+      path.join(workersDirRoot, safeDeveloper)
+    );
+    const repoDir = assertPathInside(
+      developerDir,
+      path.join(developerDir, safeRepo)
+    );
+    const versionStr = safeVersion.replaceAll(".", "_");
+    const versionDir = assertPathInside(
+      repoDir,
+      path.join(repoDir, versionStr)
+    );
+    // CRITICAL-3: Build entirely in deploy Lambda's private /tmp (isolated from shared /mnt/efs)
+    // so concurrent workers cannot perform parent-dir .yarnrc/pnpm-workspace traversal or tsc TOCTOU overwrite.
+    localBuildRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "zkcw-deploy-build-")
+    );
+    const localZipDir = assertPathInside(
+      localBuildRoot,
+      path.join(localBuildRoot, "zip")
+    );
+    const localBuildDir = assertPathInside(
+      localBuildRoot,
+      path.join(localBuildRoot, "pkg")
+    );
+    const localDistDir = assertPathInside(
+      localBuildDir,
+      path.join(localBuildDir, "dist")
+    );
+    await createFolders([localZipDir, localBuildDir]);
 
-    // Copy compiled from TypeScript to JavaScript source code of the contracts
-    // from S3 bucket to AWS lambda /tmp/contracts folder
-    console.time(`moved ${filename} to ${developerDir}`);
+    const filename = safeRepo + "." + safeVersion + ".zip";
+    const uploadKey = `__uploads/${safeDeveloper}/${filename}`;
+
+    const s3Meta = await new S3File(BUCKET, uploadKey).metadataStrict();
+    if (!s3Meta) {
+      throw new Error(`Uploaded zip not found in S3: ${uploadKey}`);
+    }
+    if (s3Meta.size > MAX_ZIP_COMPRESSED_BYTES) {
+      throw new Error(
+        `Uploaded zip exceeds maximum allowed size (${s3Meta.size} > ${MAX_ZIP_COMPRESSED_BYTES} bytes)`
+      );
+    }
+
+    console.time(`moved ${filename} to private /tmp`);
     await moveZip({
       bucket: BUCKET,
-      key: developer + "/" + filename,
-      folder: developerDir,
+      key: uploadKey,
+      folder: localZipDir,
       file: filename,
+      remove: true,
     });
-    console.timeEnd(`moved ${filename} to ${developerDir}`);
-    await listFiles(developerDir, true);
+    console.timeEnd(`moved ${filename} to private /tmp`);
 
     console.time("unzipped");
     await unzip({
-      folder: developerDir,
+      folder: localZipDir,
       filename,
-      targetDir: versionDir,
+      targetDir: localBuildDir,
     });
     console.timeEnd("unzipped");
-    await fs.rm(developerDir + "/" + filename);
+    await fs.rm(localZipDir, { recursive: true, force: true });
+
+    // Never keep plaintext .env files on shared EFS
+    await fs.rm(
+      assertPathInside(localBuildDir, path.join(localBuildDir, ".env")),
+      { force: true }
+    );
 
     console.time("installed");
     await install({
-      folder: versionDir,
+      folder: localBuildDir,
       packageManager,
       buildCommand: build,
-      env,
     });
     console.timeEnd("installed");
 
-    await listFiles(distDir, true);
+    // P2 + MEDIUM-1 + MEDIUM-2: Refuse deploying agents with any installed o1js < 3 (root, nested, aliased, or .pnpm)
+    const o1jsCheck = await checkAllInstalledO1jsVersions({
+      versionDir: localBuildDir,
+      developer: safeDeveloper,
+      repo: safeRepo,
+    });
+    if (!o1jsCheck.ok) {
+      console.error("deploy refused due to unsupported o1js:", o1jsCheck.error);
+      await JobsTable.updateStatus({
+        id,
+        jobId,
+        status: "failed",
+        result: o1jsCheck.error,
+        billedDuration: 0,
+      });
+      const deploymentsTable = new Deployments(DEPLOYMENTS_TABLE);
+      await deploymentsTable.add({
+        developer: safeDeveloper,
+        repo: safeRepo,
+        timestamp: Date.now(),
+        version: safeVersion,
+        size: s3Meta.size,
+        success: false,
+        error: o1jsCheck.error,
+      });
+      Memory.info("deploy refused");
+      console.timeEnd("deployed");
+      await sleep(1000);
+      return false;
+    }
+
+    const localDistIndex = assertPathInside(
+      localDistDir,
+      path.join(localDistDir, "index.js")
+    );
+    if (!(await isExist(localDistIndex))) {
+      throw new Error("Compiled output dist/index.js not found after build");
+    }
+    await listFiles(localDistDir, true);
+
+    // P3 + CRITICAL-3: Copy validated build from private /tmp to EFS staging folder, then atomically promote
+    stagingDir = assertPathInside(
+      repoDir,
+      path.join(repoDir, `.staging_${versionStr}_${safeJobId}`)
+    );
+    await createFolders([developerDir, repoDir]);
+    await fs.rm(stagingDir, { recursive: true, force: true });
+    await fs.cp(localBuildDir, stagingDir, {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
+    await promoteStagedVersionDir({ repoDir, stagingDir, versionDir });
+    stagingDir = undefined;
 
     await workersTable.create({
       id,
-      developer,
-      repo,
-      version,
-      size,
-      protected: protect,
+      developer: safeDeveloper,
+      repo: safeRepo,
+      version: safeVersion,
+      size: s3Meta.size,
+      protected: Boolean(protect),
       timeDeployed: Date.now(),
       timeUsed: 0,
       countUsed: 0,
     });
+
     const deploymentsTable = new Deployments(DEPLOYMENTS_TABLE);
     await deploymentsTable.add({
-      developer,
-      repo,
+      developer: safeDeveloper,
+      repo: safeRepo,
       timestamp: Date.now(),
-      version,
-      size,
+      version: safeVersion,
+      size: s3Meta.size,
       success: true,
     });
-    const billedDuration = Date.now() - timeStarted;
-    await charge({
-      id,
-      billedDuration,
-      jobId,
-    });
+    const billedDuration = Math.max(1, Date.now() - timeStarted);
+    // C3: Persist terminal jobStatus BEFORE invoking trusted sequencer billing
     await JobsTable.updateStatus({
       id,
       jobId: jobId,
       status: "finished",
       result: "deployed",
-      billedDuration, // TODO: add billed duration for clearing old deployment
+      billedDuration,
       maxAttempts: 1,
     });
+    if (brokerToken && chain) {
+      await callLambdaSync(
+        "sequencer",
+        JSON.stringify({
+          task: "billDeployJob",
+          id,
+          jobId,
+          developer: safeDeveloper,
+          repo: safeRepo,
+          chain,
+          billedDuration,
+          brokerToken,
+        }),
+        15_000
+      );
+    }
 
     console.time("cleared old deployment");
     const folders = await listFiles(repoDir, false);
     console.log("deployed versions:", folders);
+    const staleStagingCutoffMs = Date.now() - 60 * 60 * 1000;
     for (const folder of folders) {
       try {
         if (folder !== versionStr) {
+          const oldPath = assertPathInside(repoDir, path.join(repoDir, folder));
+          // M4: Never clobber an active concurrent deploy's .staging_* directory
+          if (folder.startsWith(".staging_")) {
+            const st = await fs.stat(oldPath).catch(() => undefined);
+            if (!st || st.mtimeMs > staleStagingCutoffMs) {
+              continue;
+            }
+          }
           console.log("deleting old version", folder);
-          await fs.rm(repoDir + "/" + folder, { recursive: true });
+          await fs.rm(oldPath, { recursive: true, force: true });
         }
       } catch (err: any) {
         console.error("error deleting old version", err.message);
@@ -184,7 +397,7 @@ export async function deploy(params: {
           (msg && typeof msg === "string"
             ? msg
             : "exception while installing dependencies and compiling"),
-        billedDuration: Date.now() - timeStarted,
+        billedDuration: 0,
       });
     const deploymentsTable = new Deployments(DEPLOYMENTS_TABLE);
     await deploymentsTable.add({
@@ -200,83 +413,16 @@ export async function deploy(params: {
     console.timeEnd("deployed");
     await sleep(1000);
     return false;
+  } finally {
+    if (localBuildRoot) {
+      await fs
+        .rm(localBuildRoot, { recursive: true, force: true })
+        .catch(() => {});
+    }
+    if (stagingDir) {
+      await fs
+        .rm(stagingDir, { recursive: true, force: true })
+        .catch(() => {});
+    }
   }
 }
-
-/*
-export async function zkCloudWorkerRunJestOracle(params: {
-  repo: string;
-  id: string;
-  jobId: string;
-}) {
-  console.log("zkCloudWorkerRunJestOracle", params);
-  const { repo, id, jobId } = params;
-  const timeStarted = Date.now();
-  console.time("all");
-  Memory.info("start");
-  const JobsTable = new Jobs(process.env.JOBS_TABLE!);
-
-  try {
-    const job: JobData | undefined = await JobsTable.get({
-      id: id,
-      jobId,
-    });
-    if (job === undefined) throw new Error("job not found");
-    if (job.repo !== repo) throw new Error("job name mismatch");
-    await JobsTable.updateStatus({
-      id,
-      jobId: jobId,
-      status: "started",
-    });
-    const contractsDirRoot = "/mnt/efs/worker";
-    const contractsDir = contractsDirRoot + "/" + name;
-    const cacheDir = "/mnt/efs/cache";
-    const fileName = name + ".zip";
-    const files = [fileName];
-    const functionName = job.task;
-    const args = job.args;
-
-    await listFiles(contractsDir, true);
-
-    const relativeDir = "../../../../mnt/efs/worker/" + name + "/dist/index.js";
-    await listFiles(contractsDir, true);
-    await listFiles(contractsDir + "/dist", true);
-
-    
-    //Jest Oracle code for Proof-Of-Knowledge NFTs
-    
-    const jestConfig = {
-      roots: [relativeDir + "/tests"],
-      //testRegex: "\\.spec\\.js$",
-    };
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const jestResult = await runCLI(jestConfig as any, [relativeDir]);
-    console.log("jest result", jestResult.results?.success);
-
-    await JobsTable.updateStatus({
-      id,
-      jobId: jobId,
-      status: "finished",
-      result: jestResult.results?.success ? "success" : "failure",
-      billedDuration: Date.now() - timeStarted,
-    });
-
-    console.timeEnd("all");
-    await sleep(1000);
-  } catch (err: any) {
-    console.error(err);
-    console.error("worker: Error running package");
-    await JobsTable.updateStatus({
-      id,
-      jobId: jobId,
-      status: "failed",
-      result: "run error: " + err.toString(),
-      billedDuration: Date.now() - timeStarted,
-    });
-    Memory.info("run error");
-    console.timeEnd("all");
-    await sleep(1000);
-  }
-}
-*/

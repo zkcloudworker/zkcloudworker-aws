@@ -13,49 +13,50 @@
     "web3",
     "zero knowledge"
   ],
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "DFST",
   "license": "Apache-2.0",
   "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "packageManager": "npm@12.2.3",
   "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test .test-dist/tests/host.test.js && rm -rf .test-dist",
     "deploy": "serverless deploy --aws-profile zkcloudworker",
-    "prune": "serverless prune --aws-profile zkcloudworker -n 5",
     "build": "serverless package --aws-profile zkcloudworker",
     "info": "serverless info --aws-profile zkcloudworker",
     "org": "serverless --org=dfstio --aws-profile zkcloudworker",
-    "profile": "serverless config credentials --provider aws --key ACCESS_KEY --secret SECRET_KEY --profile zkcloudworker --overwrite "
+    "profile": "serverless config credentials --provider aws --key ACCESS_KEY --secret SECRET_KEY --profile zkcloudworker --overwrite"
   },
   "devDependencies": {
     "@digitalmaas/serverless-plugin-lambda-dead-letter": "^1.0.0",
-    "@types/adm-zip": "^0.5.8",
-    "@types/aws-lambda": "^8.10.161",
-    "@types/node": "^25.9.1",
-    "esbuild": "^0.25.12",
-    "serverless": "^4.37.0",
-    "serverless-iam-roles-per-function": "^3.2.0",
-    "serverless-prune-plugin": "^2.1.0",
-    "typescript": "^5.9.3"
+    "@types/aws-lambda": "^8.10.166",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "serverless": "^4.50.0",
+    "typescript": "^7.1.2"
   },
   "dependencies": {
-    "@aws-sdk/client-cloudwatch-logs": "^3.1057.0",
-    "@aws-sdk/client-dynamodb": "^3.1057.0",
-    "@aws-sdk/client-kms": "^3.1057.0",
-    "@aws-sdk/client-lambda": "^3.1057.0",
-    "@aws-sdk/client-lightsail": "^3.1057.0",
-    "@aws-sdk/client-s3": "^3.1057.0",
-    "@aws-sdk/s3-request-presigner": "^3.1057.0",
-    "@aws-sdk/util-dynamodb": "^3.996.2",
-    "@nats-io/jetstream": "^3.4.0",
-    "@nats-io/kv": "^3.4.0",
-    "@nats-io/transport-node": "^3.4.0",
-    "@silvana-one/api": "^1.2.3",
-    "@silvana-one/prover": "^1.2.3",
-    "adm-zip": "^0.5.17",
-    "algoliasearch": "^5.53.0",
-    "axios": "^1.16.1",
-    "dotenv": "^17.4.2",
-    "jose": "^6.2.3",
-    "rate-limiter-flexible": "^7.4.0"
-  },
-  "packageManager": "yarn@4.10.3"
+    "@aws-sdk/client-cloudwatch-logs": "^3.1197.0",
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@aws-sdk/client-kms": "^3.1197.0",
+    "@aws-sdk/client-lambda": "^3.1197.0",
+    "@aws-sdk/client-lightsail": "^3.1197.0",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
+    "@aws-sdk/util-dynamodb": "^3.996.11",
+    "@nats-io/jetstream": "^3.5.0",
+    "@nats-io/kv": "^3.5.0",
+    "@nats-io/transport-node": "^3.5.0",
+    "@silvana-one/api": "^2.0.1",
+    "@silvana-one/prover": "^2.0.1",
+    "adm-zip": "^0.6.1",
+    "algoliasearch": "^5.68.0",
+    "corepack": "^0.37.0",
+    "dotenv": "^18.0.10",
+    "jose": "^6.3.1",
+    "rate-limiter-flexible": "^11.9.0"
+  }
 }

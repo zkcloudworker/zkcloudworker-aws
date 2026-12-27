@@ -1,4 +1,4 @@
-import { connect } from "@nats-io/transport-node";
+import { connect, NatsConnection } from "@nats-io/transport-node";
 import { jetstream } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 
@@ -10,15 +10,32 @@ import {
   config,
 } from "@silvana-one/prover";
 import { VerificationAnswer } from "../api/verify.js";
+import { stripInternalJobFields } from "../api/job-auth.js";
+import { isValidSafeId } from "../storage/files.js";
+
+async function closeNats(nc: NatsConnection | undefined): Promise<void> {
+  if (!nc) return;
+  try {
+    await nc.drain();
+  } catch {
+    try {
+      await nc.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
 
 export async function publishJobStatusNats(params: {
   job: JobData;
   event: JobEvent;
   publishFull?: boolean;
 }): Promise<boolean> {
-  const { job, event, publishFull } = params;
+  const { event, publishFull } = params;
+  const job = stripInternalJobFields(params.job);
+  let nc: NatsConnection | undefined;
   try {
-    const nc = await connect({
+    nc = await connect({
       servers: config.ZKCLOUDWORKER_NATS,
       timeout: 1000,
     });
@@ -26,7 +43,6 @@ export async function publishJobStatusNats(params: {
     const js = jetstream(nc, { timeout: 2_000 });
     const kvm = new Kvm(js);
     const kv = await kvm.create("profiles");
-    // const kv = await js.views.kv("profiles");
 
     if (publishFull === true) {
       await kv.put(
@@ -37,16 +53,20 @@ export async function publishJobStatusNats(params: {
     }
 
     await kv.put(
-      `zkcloudworker.jobStatus.${event.jobId}`,
+      `zkcloudworker.jobStatus.${clean(event.jobId)}`,
       JSON.stringify(event)
     );
     await kv.put(`zkcloudworker.jobStatus`, JSON.stringify(event));
 
-    await nc.drain();
     return true;
   } catch (error) {
-    console.error(`NATS: Error publishing job status`, { error, job });
+    console.error(`NATS: Error publishing job status`, {
+      error,
+      jobId: job.jobId,
+    });
     return false;
+  } finally {
+    await closeNats(nc);
   }
 }
 
@@ -58,9 +78,10 @@ export async function publishTransactionNats(params: {
   id: string;
   jobId: string;
 }): Promise<void> {
-  const { txId, metadata, developer, repo } = params;
+  const { developer, repo } = params;
+  let nc: NatsConnection | undefined;
   try {
-    const nc = await connect({
+    nc = await connect({
       servers: config.ZKCLOUDWORKER_NATS,
       timeout: 1000,
     });
@@ -72,10 +93,15 @@ export async function publishTransactionNats(params: {
       JSON.stringify(params)
     );
     await kv.put(`zkcloudworker.transaction`, JSON.stringify(params));
-
-    await nc.drain();
   } catch (error) {
-    console.error(`NATS: Error publishing transaction`, params, error);
+    console.error(`NATS: Error publishing transaction`, {
+      txId: params.txId,
+      developer,
+      repo,
+      error,
+    });
+  } finally {
+    await closeNats(nc);
   }
 }
 
@@ -88,32 +114,41 @@ export interface CloudTransactionNatsParams {
 }
 
 export async function publishCloudTransactionsNats(
-  params: CloudTransactionNatsParams
+  params: CloudTransactionNatsParams,
+  isAuthorizedRepoPublisher: boolean = false
 ): Promise<void> {
-  const { txs, developer, repo, id, jobId } = params;
+  const { txs, developer, repo, id } = params;
   const statusTime = Date.now();
+  let nc: NatsConnection | undefined;
   try {
-    const nc = await connect({
+    nc = await connect({
       servers: config.ZKCLOUDWORKER_NATS,
       timeout: 1000,
     });
     const js = jetstream(nc, { timeout: 10_000 });
     const kvm = new Kvm(js);
     const kv = await kvm.create("profiles");
-    await kv.put(
-      `zkcloudworker.rolluptxs.${clean(developer)}.${clean(repo)}`,
-      JSON.stringify({ ...params, statusTime })
-    );
+    const rollupKey = isAuthorizedRepoPublisher
+      ? `zkcloudworker.rolluptxs.${clean(developer)}.${clean(repo)}`
+      : `zkcloudworker.rolluptxs.user.${clean(id)}.${clean(developer)}.${clean(repo)}`;
+    await kv.put(rollupKey, JSON.stringify({ ...params, statusTime }));
     for (const tx of txs) {
-      await kv.put(
-        `zkcloudworker.rolluptx.${tx.txId}`,
-        JSON.stringify({ ...tx, statusTime })
-      );
+      if (!isValidSafeId(tx?.txId)) continue;
+      // HIGH-3: Scope per-transaction NATS KV key by developer and repo so no tenant can spoof another's txId
+      const txKey = isAuthorizedRepoPublisher
+        ? `zkcloudworker.rolluptx.${clean(developer)}.${clean(repo)}.${clean(tx.txId)}`
+        : `zkcloudworker.rolluptx.user.${clean(id)}.${clean(developer)}.${clean(repo)}.${clean(tx.txId)}`;
+      await kv.put(txKey, JSON.stringify({ ...tx, statusTime }));
     }
-
-    await nc.drain();
   } catch (error) {
-    console.error(`NATS: Error publishing transaction`, params, error);
+    console.error(`NATS: Error publishing transaction`, {
+      developer,
+      repo,
+      id,
+      error,
+    });
+  } finally {
+    await closeNats(nc);
   }
 }
 
@@ -124,9 +159,9 @@ export async function publishVerificationNats(params: {
   developer: string;
   repo: string;
 }): Promise<void> {
-  const { chain, metadata, developer, repo, account } = params;
+  let nc: NatsConnection | undefined;
   try {
-    const nc = await connect({
+    nc = await connect({
       servers: config.ZKCLOUDWORKER_NATS,
       timeout: 1000,
     });
@@ -134,22 +169,17 @@ export async function publishVerificationNats(params: {
     const kvm = new Kvm(js);
     const kv = await kvm.create("profiles");
     await kv.put(`zkcloudworker.zkapp`, JSON.stringify(params));
-
-    await nc.drain();
   } catch (error) {
-    console.error(`NATS: Error publishing verification`, params, error);
+    console.error(`NATS: Error publishing verification`, {
+      chain: params.chain,
+      account: params.account,
+      error,
+    });
+  } finally {
+    await closeNats(nc);
   }
 }
 
 function clean(input: string): string {
-  // Define the allowed characters based on the regular expression
-  const allowedChars = /^[-/=.\w]+$/;
-
-  // Filter the input string to include only the allowed characters
-  const filtered = input
-    .split("")
-    .filter((char) => allowedChars.test(char))
-    .join("");
-
-  return filtered;
+  return String(input ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
 }

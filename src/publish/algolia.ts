@@ -1,20 +1,35 @@
 import { JobData, JobEvent, TransactionMetadata } from "@silvana-one/prover";
 import { VerificationAnswer } from "../api/verify.js";
 import { algoliasearch } from "algoliasearch";
+import { callLambda } from "../lambda/lambda.js";
+import { stripInternalJobFields } from "../api/job-auth.js";
 
-export async function publishJobStatusAlgolia(params: {
+function getDirectAlgoliaConfig(): { project: string; key: string } | undefined {
+  const project = process.env.ALGOLIA_PROJECT;
+  const key = process.env.ALGOLIA_KEY;
+  if (!project || !key || key.trim() === "") {
+    return undefined;
+  }
+  return { project, key };
+}
+
+function getAlgoliaClient() {
+  const cfg = getDirectAlgoliaConfig();
+  if (!cfg) {
+    throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
+  }
+  return algoliasearch(cfg.project, cfg.key);
+}
+
+export async function publishJobStatusAlgoliaDirect(params: {
   job: JobData;
   event: JobEvent;
   publishFull?: boolean;
 }): Promise<void> {
-  const { job, event } = params;
+  const { event } = params;
+  const job = stripInternalJobFields(params.job);
   try {
-    const ALGOLIA_PROJECT = process.env.ALGOLIA_PROJECT;
-    const ALGOLIA_KEY = process.env.ALGOLIA_KEY;
-    if (!ALGOLIA_PROJECT || !ALGOLIA_KEY) {
-      throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
-    }
-    const client = algoliasearch(ALGOLIA_PROJECT, ALGOLIA_KEY);
+    const client = getAlgoliaClient();
 
     const jobIndex = "zk-jobs";
     const data = {
@@ -66,8 +81,31 @@ export async function publishJobStatusAlgolia(params: {
       );
     }
   } catch (error) {
-    console.error("publishJobStatusAlgolia error:", { error, job });
+    console.error("publishJobStatusAlgolia error:", { error, jobId: job.jobId });
   }
+}
+
+export async function publishJobStatusAlgolia(params: {
+  job: JobData;
+  event: JobEvent;
+  publishFull?: boolean;
+}): Promise<void> {
+  if (getDirectAlgoliaConfig()) {
+    await publishJobStatusAlgoliaDirect(params);
+    return;
+  }
+  const job = stripInternalJobFields(params.job);
+  await callLambda(
+    "algolia",
+    JSON.stringify({
+      action: "jobStatus",
+      payload: {
+        id: job.id,
+        jobId: job.jobId,
+        eventTime: params.event.eventTime,
+      },
+    })
+  );
 }
 
 export async function publishPayment(params: {
@@ -77,12 +115,7 @@ export async function publishPayment(params: {
 }): Promise<void> {
   const { txHash } = params;
   try {
-    const ALGOLIA_PROJECT = process.env.ALGOLIA_PROJECT;
-    const ALGOLIA_KEY = process.env.ALGOLIA_KEY;
-    if (!ALGOLIA_PROJECT || !ALGOLIA_KEY) {
-      throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
-    }
-    const client = algoliasearch(ALGOLIA_PROJECT, ALGOLIA_KEY);
+    const client = getAlgoliaClient();
 
     const jobIndex = "payments";
     const data = {
@@ -92,7 +125,7 @@ export async function publishPayment(params: {
     let result = await client.saveObject({ indexName: jobIndex, body: data });
     if (result.taskID === undefined) {
       console.error(
-        "publishJobStatusAlgolia: Algolia write result for payment",
+        "publishPayment: Algolia write result for payment",
         txHash,
         "is ",
         result
@@ -103,7 +136,8 @@ export async function publishPayment(params: {
   }
 }
 
-export async function publishTransactionAlgolia(params: {
+export async function publishTransactionAlgoliaDirect(params: {
+  chain?: string;
   txId: string;
   metadata: TransactionMetadata;
   developer: string;
@@ -113,12 +147,7 @@ export async function publishTransactionAlgolia(params: {
 }): Promise<void> {
   const { txId } = params;
   try {
-    const ALGOLIA_PROJECT = process.env.ALGOLIA_PROJECT;
-    const ALGOLIA_KEY = process.env.ALGOLIA_KEY;
-    if (!ALGOLIA_PROJECT || !ALGOLIA_KEY) {
-      throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
-    }
-    const client = algoliasearch(ALGOLIA_PROJECT, ALGOLIA_KEY);
+    const client = getAlgoliaClient();
 
     const jobIndex = "transactions";
     const data = {
@@ -139,6 +168,28 @@ export async function publishTransactionAlgolia(params: {
   }
 }
 
+export async function publishTransactionAlgolia(params: {
+  chain?: string;
+  txId: string;
+  metadata: TransactionMetadata;
+  developer: string;
+  repo: string;
+  id: string;
+  jobId: string;
+}): Promise<void> {
+  if (getDirectAlgoliaConfig()) {
+    await publishTransactionAlgoliaDirect(params);
+    return;
+  }
+  await callLambda(
+    "algolia",
+    JSON.stringify({
+      action: "transaction",
+      payload: params,
+    })
+  );
+}
+
 export async function publishChargeAlgolia(params: {
   jobId: string;
   id: string;
@@ -147,12 +198,7 @@ export async function publishChargeAlgolia(params: {
 }): Promise<void> {
   const { jobId } = params;
   try {
-    const ALGOLIA_PROJECT = process.env.ALGOLIA_PROJECT;
-    const ALGOLIA_KEY = process.env.ALGOLIA_KEY;
-    if (!ALGOLIA_PROJECT || !ALGOLIA_KEY) {
-      throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
-    }
-    const client = algoliasearch(ALGOLIA_PROJECT, ALGOLIA_KEY);
+    const client = getAlgoliaClient();
 
     const jobIndex = "charges";
     const data = {
@@ -163,7 +209,7 @@ export async function publishChargeAlgolia(params: {
     let result = await client.saveObject({ indexName: jobIndex, body: data });
     if (result.taskID === undefined) {
       console.error(
-        "publishChargeAlgolia: Algolia write result for transaction",
+        "publishChargeAlgolia: Algolia write result for charge",
         params,
         "is ",
         result
@@ -174,21 +220,16 @@ export async function publishChargeAlgolia(params: {
   }
 }
 
-export async function publishVerificationAlgolia(params: {
+export async function publishVerificationAlgoliaDirect(params: {
   chain: string;
   account: string;
   metadata: VerificationAnswer;
   developer: string;
   repo: string;
 }): Promise<void> {
-  const { chain, metadata, developer, repo, account } = params;
+  const { chain, account } = params;
   try {
-    const ALGOLIA_PROJECT = process.env.ALGOLIA_PROJECT;
-    const ALGOLIA_KEY = process.env.ALGOLIA_KEY;
-    if (!ALGOLIA_PROJECT || !ALGOLIA_KEY) {
-      throw new Error("ALGOLIA_PROJECT or ALGOLIA_KEY is not set");
-    }
-    const client = algoliasearch(ALGOLIA_PROJECT, ALGOLIA_KEY);
+    const client = getAlgoliaClient();
 
     const jobIndex = "zkapps";
     const data = {
@@ -198,13 +239,48 @@ export async function publishVerificationAlgolia(params: {
     let result = await client.saveObject({ indexName: jobIndex, body: data });
     if (result.taskID === undefined) {
       console.error(
-        "publishTransactionAlgolia: Algolia write result for zkapp",
-        params,
+        "publishVerificationAlgolia: Algolia write result for zkapp",
+        { chain, account },
         "is ",
         result
       );
     }
   } catch (error) {
-    console.error("publishTransactionAlgolia error:", { error, params });
+    console.error("publishVerificationAlgolia error:", { error, chain, account });
   }
+}
+
+export async function publishVerificationAlgolia(params: {
+  chain: string;
+  account: string;
+  metadata: VerificationAnswer;
+  developer: string;
+  repo: string;
+  id?: string;
+  jobId?: string;
+}): Promise<void> {
+  if (getDirectAlgoliaConfig()) {
+    await publishVerificationAlgoliaDirect({
+      chain: params.chain,
+      account: params.account,
+      metadata: params.metadata,
+      developer: params.developer,
+      repo: params.repo,
+    });
+    return;
+  }
+  await callLambda(
+    "algolia",
+    JSON.stringify({
+      action: "verification",
+      payload: {
+        chain: params.chain,
+        account: params.account,
+        developer: params.developer,
+        repo: params.repo,
+        id: params.id,
+        jobId: params.jobId,
+      },
+    })
+  );
 }

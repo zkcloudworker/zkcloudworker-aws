@@ -34,3 +34,4 @@ env*.json
 logs/
 plans/
 data/
+.test-dist/

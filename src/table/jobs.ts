@@ -9,6 +9,11 @@ import {
 } from "@silvana-one/prover";
 import { CanonicalBlockchain } from "@silvana-one/api";
 import { stringHash } from "../api/hash.js";
+import {
+  computeChargeToken,
+  InternalJobData,
+  stripInternalJobFields,
+} from "../api/job-auth.js";
 import { publishJobStatus } from "../publish/publish.js";
 
 const JOB_EVENTS_TABLE = process.env.JOB_EVENTS_TABLE!;
@@ -35,6 +40,8 @@ export class Jobs extends Table<JobData> {
     billedDuration?: number;
     jobId?: string;
     timeFinished?: number;
+    parentJobId?: string;
+    spawnDepth?: number;
   }): Promise<string | undefined> {
     const {
       id,
@@ -52,6 +59,8 @@ export class Jobs extends Table<JobData> {
       result,
       billedDuration,
       timeFinished,
+      parentJobId,
+      spawnDepth,
     } = params;
     const timeCreated: number = params.timeCreated ?? Date.now();
     const jobId: string =
@@ -67,8 +76,8 @@ export class Jobs extends Table<JobData> {
             salt: makeString(32),
           })
         );
-    //id + "." + timeCreated.toString() + "." + makeString(32);
-    const item: JobData = {
+    const chargeToken = computeChargeToken(id, jobId);
+    const item: InternalJobData = {
       id,
       jobId,
       developer,
@@ -87,6 +96,9 @@ export class Jobs extends Table<JobData> {
       result,
       billedDuration,
       timeFinished,
+      chargeToken,
+      parentJobId,
+      spawnDepth,
     };
     try {
       const event = {
@@ -94,13 +106,12 @@ export class Jobs extends Table<JobData> {
         eventTime: timeCreated,
         jobStatus: status ?? ("created" as JobStatus),
       };
-      const publishPromise = publishJobStatus({
-        job: item,
+      await this.create(item);
+      await publishJobStatus({
+        job: stripInternalJobFields(item),
         event,
         publishFull: true,
       });
-      await this.create(item);
-      await publishPromise;
 
       return jobId;
     } catch (error: any) {
@@ -117,7 +128,8 @@ export class Jobs extends Table<JobData> {
     logStreams?: LogStream[];
     maxAttempts?: number;
     billedDuration?: number;
-  }): Promise<void> {
+    requiredStatus?: JobStatus;
+  }): Promise<boolean> {
     const {
       id,
       jobId,
@@ -126,6 +138,7 @@ export class Jobs extends Table<JobData> {
       logStreams,
       billedDuration,
       maxAttempts,
+      requiredStatus,
     } = params;
     if (
       status === "finished" &&
@@ -141,64 +154,61 @@ export class Jobs extends Table<JobData> {
 
     const time: number = Date.now();
     try {
+      const names: Record<string, string> = { "#S": "jobStatus" };
+      const values: Record<string, any> = { ":status": status, ":time": time };
+      const setClauses: string[] = ["#S = :status"];
+      let conditionExpression: string | undefined = undefined;
+      if (requiredStatus !== undefined) {
+        values[":requiredStatus"] = requiredStatus;
+        conditionExpression = "#S = :requiredStatus";
+      }
+
+      if (status === "finished") {
+        names["#T"] = "timeFinished";
+      } else if (status === "started") {
+        names["#T"] = "timeStarted";
+      } else if (status === "used") {
+        names["#T"] = "timeUsed";
+      } else {
+        names["#T"] = "timeFailed";
+      }
+      setClauses.push("#T = :time");
+
+      if (result !== undefined) {
+        names["#R"] = "result";
+        values[":result"] = result;
+        setClauses.push("#R = :result");
+      }
+      if (billedDuration !== undefined) {
+        names["#B"] = "billedDuration";
+        values[":billedDuration"] = billedDuration;
+        setClauses.push("#B = :billedDuration");
+      }
+      if (maxAttempts !== undefined) {
+        names["#M"] = "maxAttempts";
+        values[":maxAttempts"] = maxAttempts;
+        setClauses.push("#M = :maxAttempts");
+      }
+      if (logStreams !== undefined) {
+        names["#L"] = "logStreams";
+        values[":logStreams"] = logStreams;
+        setClauses.push("#L = :logStreams");
+      }
+      if (status === "used" && result !== undefined) {
+        names["#TF"] = "timeFinished";
+        setClauses.push("#TF = :time");
+      }
+
+      // Use ReturnValues: "NONE" so DynamoDB dynamodb:Attributes IAM restrictions succeed,
+      // and pass rethrowOnError=true (HIGH-2) so ConditionalCheckFailedException is never swallowed.
       await this.updateData(
-        {
-          id: id,
-          jobId,
-        },
-        status === "finished" && logStreams !== undefined
-          ? {
-              "#S": "jobStatus",
-              "#T": "timeFinished",
-              "#R": "result",
-              "#B": "billedDuration",
-              "#M": "maxAttempts",
-              "#L": "logStreams",
-            }
-          : status === "finished" && logStreams === undefined
-          ? {
-              "#S": "jobStatus",
-              "#T": "timeFinished",
-              "#R": "result",
-              "#B": "billedDuration",
-              "#M": "maxAttempts",
-            }
-          : status === "started"
-          ? { "#S": "jobStatus", "#T": "timeStarted", "#L": "logStreams" }
-          : status === "used"
-          ? { "#S": "jobStatus", "#T": "timeUsed" }
-          : { "#S": "jobStatus", "#T": "timeFailed" },
-        status === "finished" && logStreams !== undefined
-          ? {
-              ":status": status,
-              ":time": time,
-              ":result": result,
-              ":billedDuration": billedDuration,
-              ":maxAttempts": maxAttempts,
-              ":logStreams": logStreams,
-            }
-          : status === "finished" && logStreams === undefined
-          ? {
-              ":status": status,
-              ":time": time,
-              ":result": result,
-              ":billedDuration": billedDuration,
-              ":maxAttempts": maxAttempts,
-            }
-          : status === "started"
-          ? {
-              ":status": status,
-              ":time": time,
-              ":logStreams": logStreams,
-            }
-          : { ":status": status, ":time": time },
-        status === "finished" && logStreams !== undefined
-          ? "set #S = :status, #T = :time, #R = :result, #B = :billedDuration, #M = :maxAttempts, #L = :logStreams"
-          : status === "finished" && logStreams === undefined
-          ? "set #S = :status, #T = :time, #R = :result, #B = :billedDuration, #M = :maxAttempts"
-          : status === "started"
-          ? "set #S = :status, #T = :time, #L = :logStreams"
-          : "set #S = :status, #T = :time"
+        { id, jobId },
+        names,
+        values,
+        `set ${setClauses.join(", ")}`,
+        conditionExpression,
+        "NONE",
+        true
       );
       await sleep(100);
       const job = await this.get({
@@ -220,10 +230,18 @@ export class Jobs extends Table<JobData> {
         jobStatus: status,
         result,
       };
-      await publishJobStatus({ job, event });
+      await publishJobStatus({ job: stripInternalJobFields(job), event });
       await jobEvents.create(event);
+      return true;
     } catch (error: any) {
+      if (
+        requiredStatus !== undefined &&
+        error?.name === "ConditionalCheckFailedException"
+      ) {
+        return false;
+      }
       console.error("Error: Jobs: updateStatus", error);
+      return false;
     }
   }
 

@@ -4,10 +4,10 @@ import {
   getBalanceFromGraphQL,
   DeployerKeyPair,
 } from "@silvana-one/prover";
-import { CanonicalBlockchain, networks } from "@silvana-one/api";
+import { networks } from "@silvana-one/api";
 import { GASTANKS } from "./gastanks.js";
 import { Deployers } from "../table/deployers.js";
-import { chainName } from "../api/chain.js";
+import { chainName, SupportedChain } from "../api/chain.js";
 
 const GAS_TANK_MIN_LIMIT = 5 * 10 ** 9;
 const DELAY = 60 * 60 * 1000; // 1 hour
@@ -18,26 +18,22 @@ var deployer3: number | undefined;
 
 export async function getDeployer(
   minimumBalance: number = GAS_TANK_MIN_LIMIT,
-  chain: CanonicalBlockchain
+  chain: SupportedChain
 ): Promise<DeployerKeyPair | undefined> {
-  if (
-    chain !== "mina:devnet" &&
-    chain !== "mina:testnet" &&
-    chain !== "zeko:testnet"
-  ) {
-    console.error(
-      "Only mina:devnet, mina:testnet and zeko:testnet are supported for now in getDeployer"
-    );
+  if (chain !== "mina:devnet") {
+    console.error("Only mina:devnet is supported in getDeployer", { chain });
     return undefined;
   }
-  const mina = networks.find((n) => n.chainId === chain)?.mina;
+  const mina = networks.find(
+    (n) => (n.chainId as SupportedChain) === chain
+  )?.mina;
   if (mina === undefined) {
     console.error(`Network ${chain} not found`);
     return undefined;
   }
   let count = 0;
   let found = false;
-  let i: number = Math.floor(Math.random() * (GASTANKS.length - 1));
+  let i: number = Math.floor(Math.random() * GASTANKS.length);
   let gasTank: DeployerKeyPair = GASTANKS[i];
   while (
     i === deployer1 ||
@@ -49,7 +45,7 @@ export async function getDeployer(
     count++;
     if (i === deployer1 || i === deployer2 || i === deployer3) {
       console.log(`Deployer ${i} was recently used or empty, finding another`);
-      i = Math.floor(Math.random() * (GASTANKS.length - 1));
+      i = Math.floor(Math.random() * GASTANKS.length);
       gasTank = GASTANKS[i];
     } else {
       const { canUse, balance } = await checkGasTank({
@@ -72,7 +68,7 @@ export async function getDeployer(
         console.log(
           `Deployer ${i} with publicKey ${gasTank.publicKey} was recently used or empty, finding another`
         );
-        i = Math.floor(Math.random() * (GASTANKS.length - 1));
+        i = Math.floor(Math.random() * GASTANKS.length);
         gasTank = GASTANKS[i];
         count++;
         if (count > GASTANKS.length * 2) {
@@ -89,11 +85,11 @@ async function checkGasTank(params: {
   gasTank: DeployerKeyPair;
   minimumBalance: number;
   mina: string[];
-  chain: CanonicalBlockchain;
+  chain: SupportedChain;
 }): Promise<{ canUse: boolean; balance: bigint }> {
   const { gasTank, minimumBalance, mina, chain } = params;
   const cloudChain = chainName(chain);
-  if (chainName === undefined) {
+  if (cloudChain === undefined) {
     console.error("Unsupported chain", chain);
     return { canUse: false, balance: 0n };
   }
@@ -119,17 +115,13 @@ async function checkGasTank(params: {
   const deployersTable = new Deployers(process.env.DEPLOYERS_TABLE!);
   const deployer = await deployersTable.get({
     publicKey: gasTank.publicKey,
-    chain: chainName(chain),
+    chain: cloudChain,
   });
   const code = makeString(20);
   if (
     deployer === undefined ||
     (deployer.timeUsed !== undefined && deployer.timeUsed + DELAY < Date.now())
   ) {
-    if (cloudChain === undefined) {
-      console.error("checkGasTank: Unsupported chain", chain);
-      return { canUse: false, balance: 0n };
-    }
     await deployersTable.create({
       publicKey: gasTank.publicKey,
       chain: cloudChain,
@@ -139,7 +131,7 @@ async function checkGasTank(params: {
     await sleep(1000);
     const check = await deployersTable.get({
       publicKey: gasTank.publicKey,
-      chain,
+      chain: cloudChain,
     });
     if (check && check.code === code) {
       return { canUse: true, balance: balanceGasTank };

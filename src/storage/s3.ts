@@ -7,8 +7,8 @@ import {
   CopyObjectCommand,
   GetObjectCommandOutput,
 } from "@aws-sdk/client-s3";
-import axios from "axios";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isS3NotFoundError } from "./worker-env.js";
 
 export class S3File {
   private readonly _client: S3Client;
@@ -38,21 +38,31 @@ export class S3File {
 
   public async put(
     data: Buffer | string,
-    mimeType: string | undefined
+    mimeType: string | undefined,
+    metadata?: Record<string, string>
   ): Promise<void> {
     try {
-      const params = {
+      const params: {
+        Bucket: string;
+        Key: string;
+        Body: Buffer | string;
+        ContentType: string;
+        Metadata?: Record<string, string>;
+      } = {
         Bucket: this.bucket,
         Key: this.key,
         Body: data,
         ContentType: mimeType ?? "application/octet-stream",
       };
-      //console.log("S3File: put", params);
+      if (metadata !== undefined) {
+        params.Metadata = metadata;
+      }
       const command = new PutObjectCommand(params);
-      const response = await this._client.send(command);
+      await this._client.send(command);
       console.log("Success: S3File: put");
     } catch (error: any) {
       console.error("Error: S3File: put", error);
+      throw error;
     }
   }
 
@@ -104,6 +114,7 @@ export class S3File {
     | {
         size: number;
         mimeType: string;
+        metadata?: Record<string, string>;
       }
     | undefined
   > {
@@ -116,14 +127,48 @@ export class S3File {
       const command = new HeadObjectCommand(params);
       const data = await this._client.send(command);
       console.log("Success: S3File: metadata", data);
-      if (data && data.ContentType && data.ContentLength) {
+      if (data && data.ContentType && data.ContentLength !== undefined) {
         const mimeType: string = data.ContentType;
         const size: number = data.ContentLength;
-        return { size, mimeType };
+        return { size, mimeType, metadata: data.Metadata };
       } else return undefined;
     } catch (error: any) {
       console.log("Error: S3File: metadata", error);
       return undefined;
+    }
+  }
+
+  // MEDIUM-3: Strict metadata lookup that returns undefined ONLY on 404/NoSuchKey/NotFound,
+  // rethrowing transient/AccessDenied S3 errors so ownership/existence guards fail closed.
+  public async metadataStrict(): Promise<
+    | {
+        size: number;
+        mimeType: string;
+        metadata?: Record<string, string>;
+      }
+    | undefined
+  > {
+    try {
+      const params = {
+        Bucket: this.bucket,
+        Key: this.key,
+      };
+      const command = new HeadObjectCommand(params);
+      const data = await this._client.send(command);
+      if (data && data.ContentType && data.ContentLength !== undefined) {
+        return {
+          size: data.ContentLength,
+          mimeType: data.ContentType,
+          metadata: data.Metadata,
+        };
+      }
+      return undefined;
+    } catch (error: any) {
+      if (isS3NotFoundError(error)) {
+        return undefined;
+      }
+      console.error("Error: S3File: metadataStrict", error);
+      throw error;
     }
   }
 
@@ -190,6 +235,7 @@ export class S3File {
       console.log("Success: S3File: copy");
     } catch (error: any) {
       console.error("Error: S3File: copy", error);
+      throw error;
     }
   }
 
@@ -199,6 +245,7 @@ export class S3File {
       await this.remove();
     } catch (error: any) {
       console.error("Error: S3File: move", error);
+      throw error;
     }
   }
 
@@ -207,11 +254,20 @@ export class S3File {
     mimeType: string | undefined
   ): Promise<void> {
     try {
-      const response = await axios.get(url, { responseType: "arraybuffer" });
-      const buffer = Buffer.from(response.data, "binary");
+      const response = await fetch(url, {
+        redirect: "error",
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!response.ok) {
+        throw new Error(
+          `Failed to fetch ${url}: ${response.status} ${response.statusText}`
+        );
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
       await this.put(buffer, mimeType);
     } catch (error: any) {
       console.error("Error: S3File: upload", error);
+      throw error;
     }
   }
 }
@@ -219,7 +275,7 @@ export class S3File {
 export async function copyStringToS3(str: string): Promise<string> {
   try {
     console.log("copyJSONtoS3");
-    const filename = Date.now().toString() + ".json";
+    const filename = `${Date.now()}.${randomUUID()}.json`;
     const file = new S3File(process.env.BUCKET!, filename);
     await file.put(str, "application/json");
     console.log("Saved", filename);

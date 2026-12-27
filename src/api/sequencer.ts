@@ -1,3 +1,5 @@
+import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { marshall } from "@aws-sdk/util-dynamodb";
 import { Jobs } from "../table/jobs.js";
 import { Steps } from "../table/steps.js";
 import { Proofs } from "../table/proofs.js";
@@ -12,10 +14,81 @@ import {
 import { CanonicalBlockchain } from "@silvana-one/api";
 import { StepsData, StepTask } from "../model/stepsData.js";
 import { callLambda } from "../lambda/lambda.js";
-import { chainName } from "./chain.js";
+import { chainName, SupportedChain } from "./chain.js";
 import { S3File } from "../storage/s3.js";
 import { getLogs } from "./logs.js";
-import { charge } from "../table/balance.js";
+import { charge, getBalance } from "../table/balance.js";
+import {
+  computeBrokerToken,
+  computeChargeAuthToken,
+  computeEnvCapabilityToken,
+  computeSequencerInternalToken,
+  InternalJobData,
+  stripInternalJobFields,
+  verifyJobAuthorization,
+} from "./job-auth.js";
+import { assertSafeJobPayloadKey } from "../storage/files.js";
+import { KeyValue, saveSystemDataByKey } from "../table/kv.js";
+
+const MAX_RECURSIVE_BILL_MS = 64 * 300_000;
+const MAX_STEP_BILL_MS = 300_000;
+
+// CRITICAL-4(a) + CRITICAL-5: Sum accumulated + elapsed step durations across all live STEPS_TABLE rows
+// When forFailureOrTimeout is true, in-flight ("started" / "created") sibling steps are billed at MAX_STEP_BILL_MS
+// because AWS Lambda cannot cancel already-dispatched async invocations mid-flight.
+export async function computeRecursiveStepsBilledMs(params: {
+  jobId: string;
+  stepsTable: Steps;
+  fallbackTxNumber?: number;
+  forFailureOrTimeout?: boolean;
+}): Promise<number> {
+  const { jobId, stepsTable, fallbackTxNumber, forFailureOrTimeout } = params;
+  const now = Date.now();
+  let rows: StepsData[] = [];
+  try {
+    rows = await stepsTable.queryData("jobId = :id", { ":id": jobId });
+  } catch (err) {
+    console.error("computeRecursiveStepsBilledMs queryData error:", {
+      jobId,
+      err,
+    });
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return Math.min(
+      MAX_RECURSIVE_BILL_MS,
+      Math.max(1, fallbackTxNumber ?? 1) * MAX_STEP_BILL_MS
+    );
+  }
+  let total = 0;
+  for (const s of rows) {
+    const prior =
+      typeof s.billedDuration === "number" &&
+      Number.isFinite(s.billedDuration) &&
+      s.billedDuration > 0
+        ? s.billedDuration
+        : 0;
+    let ownElapsed = 0;
+    if (
+      forFailureOrTimeout === true &&
+      (s.stepStatus === "started" || s.stepStatus === "created")
+    ) {
+      ownElapsed = MAX_STEP_BILL_MS;
+    } else if (
+      typeof s.timeStarted === "number" &&
+      Number.isFinite(s.timeStarted)
+    ) {
+      const endTs =
+        typeof s.timeFinished === "number" && Number.isFinite(s.timeFinished)
+          ? s.timeFinished
+          : typeof s.timeFailed === "number" && Number.isFinite(s.timeFailed)
+          ? s.timeFailed
+          : now;
+      ownElapsed = Math.min(MAX_STEP_BILL_MS, Math.max(1, endTs - s.timeStarted));
+    }
+    total += prior + ownElapsed;
+  }
+  return Math.min(MAX_RECURSIVE_BILL_MS, Math.max(1, Math.ceil(total)));
+}
 
 export class Sequencer {
   jobsTable: string;
@@ -60,7 +133,9 @@ export class Sequencer {
     metadata?: string;
     userId?: string;
     webhook?: string;
-    chain: CanonicalBlockchain;
+    chain: SupportedChain;
+    parentJobId?: string;
+    spawnDepth?: number;
   }): Promise<string | undefined> {
     const {
       id,
@@ -75,13 +150,10 @@ export class Sequencer {
       txNumber,
       webhook,
       chain,
+      parentJobId,
+      spawnDepth,
     } = params;
-    if (
-      chain !== "mina:devnet" &&
-      chain !== "mina:testnet" &&
-      chain !== "zeko:testnet" &&
-      chain !== "mina:mainnet"
-    ) {
+    if (chain !== "mina:devnet" && chain !== "mina:mainnet") {
       console.error(
         "Error: Sequencer: createJob: chain is not supported",
         chain
@@ -101,14 +173,37 @@ export class Sequencer {
       txNumber,
       metadata,
       userId,
-      chain,
+      chain: chain as CanonicalBlockchain,
       logStreams: this.logStream ? [this.logStream] : [],
+      parentJobId,
+      spawnDepth,
     });
-    if (jobId !== undefined)
-      await callLambda(
+    if (jobId !== undefined) {
+      const sequencerAuthToken = computeSequencerInternalToken({
+        task: "start",
+        id: this.id,
+        jobId,
+      });
+      const invoked = await callLambda(
         "sequencer",
-        JSON.stringify({ task: "start", id: this.id, jobId })
+        JSON.stringify({
+          task: "start",
+          id: this.id,
+          jobId,
+          sequencerAuthToken,
+        })
       );
+      if (!invoked) {
+        await JobsTable.updateStatus({
+          id,
+          jobId,
+          status: "failed",
+          result: "error: failed to invoke sequencer Lambda",
+          billedDuration: 0,
+        });
+        return undefined;
+      }
+    }
     return jobId;
   }
 
@@ -139,11 +234,36 @@ export class Sequencer {
     if (this.jobId === undefined) throw new Error("jobId is undefined");
     const JobsTable = new Jobs(this.jobsTable);
     const StepsTable = new Steps(this.stepsTable);
-    const job: JobData | undefined = await JobsTable.get({
+    const job = await verifyJobAuthorization({
       id: this.id,
       jobId: this.jobId,
+      jobsTable: JobsTable,
     });
-    if (job === undefined) throw new Error("job not found");
+    if (job === undefined) {
+      console.error("Sequencer: startJob: unauthorized or missing job", {
+        id: this.id,
+        jobId: this.jobId,
+      });
+      throw new Error("unauthorized or missing job");
+    }
+    // H1: Prevent replay, stale jobs, non-recursive jobs, and zero-balance starts
+    if (Date.now() - job.timeCreated > 60 * 60 * 1000) {
+      console.error("Sequencer: startJob: job is too old", {
+        id: this.id,
+        jobId: this.jobId,
+      });
+      return;
+    }
+    if (
+      typeof job.filename !== "string" ||
+      !job.filename.includes("/recursiveProof.")
+    ) {
+      console.error("Sequencer: startJob: not a recursiveProof job", {
+        id: this.id,
+        jobId: this.jobId,
+      });
+      return;
+    }
     if (job.txNumber === 0) {
       await JobsTable.updateStatus({
         id: this.id,
@@ -152,9 +272,55 @@ export class Sequencer {
       });
       throw new Error("txNumber is 0");
     }
-    if (job.filename === undefined) throw new Error("filename is undefined");
+    const balance = await getBalance(this.id);
+    if (balance <= 0) {
+      console.error("Sequencer: startJob: insufficient balance", {
+        id: this.id,
+        jobId: this.jobId,
+        balance,
+      });
+      await JobsTable.updateStatus({
+        id: this.id,
+        jobId: this.jobId,
+        status: "failed",
+        result: "Low balance for this JWT key, please topup",
+        billedDuration: 0,
+      });
+      return;
+    }
+    // H1: Atomically claim one-time sequencerStartedAt (protected attribute outside worker IAM)
+    try {
+      await JobsTable.client.send(
+        new UpdateItemCommand({
+          TableName: this.jobsTable,
+          Key: marshall({ id: this.id, jobId: this.jobId }),
+          UpdateExpression: "SET #SSA = :now",
+          ConditionExpression:
+            "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#SSA) AND attribute_not_exists(chargedAt) AND attribute_not_exists(timeFinished) AND attribute_not_exists(timeFailed)",
+          ExpressionAttributeNames: {
+            "#S": "jobStatus",
+            "#SSA": "sequencerStartedAt",
+          },
+          ExpressionAttributeValues: marshall({
+            ":created": "created",
+            ":now": Date.now(),
+          }),
+        })
+      );
+    } catch (condErr: any) {
+      if (condErr?.name === "ConditionalCheckFailedException") {
+        console.error(
+          "Sequencer: startJob: job already started or terminal, refusing replay",
+          { id: this.id, jobId: this.jobId, status: job.jobStatus }
+        );
+        return;
+      }
+      throw condErr;
+    }
+
+    const safeFilename = assertSafeJobPayloadKey(job.developer, job.filename);
     let transactions: string[] = [];
-    const file = new S3File(process.env.BUCKET!, job.filename);
+    const file = new S3File(process.env.BUCKET!, safeFilename);
     const data = await file.get();
     if (data?.Body === undefined)
       throw new Error("Error: data.Body is undefined");
@@ -182,8 +348,84 @@ export class Sequencer {
       return;
     }
 
+    const stepChain = chainName(job.chain);
+    if (stepChain === undefined) {
+      throw new Error(`Unsupported step chain: ${String(job.chain)}`);
+    }
+
+    // Mark job as started and register activeJob marker BEFORE invoking step Lambdas
+    await JobsTable.updateStatus({
+      id: this.id,
+      jobId: this.jobId,
+      status: "started",
+      logStreams: job?.logStreams
+        ? this.logStream
+          ? [...job.logStreams, this.logStream]
+          : job.logStreams
+        : this.logStream
+        ? [this.logStream]
+        : [],
+    });
+    await saveSystemDataByKey(
+      `activeJob:${this.jobId}`,
+      JSON.stringify({
+        id: this.id,
+        jobId: this.jobId,
+        developer: job.developer,
+        repo: job.repo,
+        timeStarted: Date.now(),
+        timeoutMs: 32 * 60 * 1000,
+        penaltyMs: Math.min(64 * 300_000, Math.max(1, job.txNumber) * 300_000),
+        isRecursive: true,
+      })
+    );
+
     for (let i = 0; i < transactions.length; i++) {
+      // CRITICAL-4(a): Abort step dispatch loop early if an already-launched sibling step failed the job
+      if (i > 0 && i % 4 === 0) {
+        const curJob = (await JobsTable.get({
+          id: this.id,
+          jobId: this.jobId,
+        })) as InternalJobData | undefined;
+        if (
+          !curJob ||
+          curJob.jobStatus !== "started" ||
+          curJob.stepFailedAt !== undefined ||
+          curJob.chargedAt !== undefined
+        ) {
+          console.log(
+            "Sequencer: startJob: aborting step dispatch loop because job is no longer active",
+            { id: this.id, jobId: this.jobId, dispatched: i }
+          );
+          return;
+        }
+      }
       const stepId: string = i.toString();
+      // M3 + CRITICAL-4 + CRITICAL-5: Mint distinct single-use envToken, step-lifecycle token, and cloud broker token
+      const stepEnvToken = computeEnvCapabilityToken({
+        id: this.id,
+        jobId: this.jobId,
+        developer: job.developer,
+        repo: job.repo,
+      });
+      const stepLifecycleToken = computeBrokerToken({
+        scope: "step-lifecycle",
+        id: this.id,
+        jobId: this.jobId,
+        stepId,
+        developer: job.developer,
+        repo: job.repo,
+        chain: job.chain,
+      });
+      const stepBrokerToken = computeBrokerToken({
+        scope: "cloud",
+        id: this.id,
+        jobId: this.jobId,
+        stepId,
+        developer: job.developer,
+        repo: job.repo,
+        chain: job.chain,
+      });
       const stepData: StepsData = {
         jobId: this.jobId,
         stepId,
@@ -206,34 +448,105 @@ export class Sequencer {
       };
       try {
         await StepsTable.create(stepData);
-        await callLambda(
-          "step-" + chainName(job.chain),
-          JSON.stringify({ stepData })
+        const invoked = await callLambda(
+          "step-" + stepChain,
+          JSON.stringify({
+            stepData,
+            envToken: stepEnvToken,
+            lifecycleToken: stepLifecycleToken,
+            brokerToken: stepBrokerToken,
+          })
         );
+        if (!invoked) {
+          throw new Error(`Failed to invoke step-${stepChain}`);
+        }
       } catch (error: any) {
         console.error("Error: Sequencer: startJob", error);
         throw new Error("Error: Sequencer: startJob");
       }
     }
+    await this.run();
+  }
+
+  // CRITICAL-5: Bill elapsed step compute whenever a recursive job times out or fails after loading agent env
+  private async failAndBillRecursiveJob(reason: string): Promise<void> {
+    if (this.jobId === undefined) return;
+    const JobsTable = new Jobs(this.jobsTable);
+    const StepsTable = new Steps(this.stepsTable);
+    const fullJob = (await JobsTable.get({
+      id: this.id,
+      jobId: this.jobId,
+    })) as InternalJobData | undefined;
+    if (!fullJob || fullJob.jobStatus !== "started" || fullJob.chargedAt !== undefined) {
+      if (process.env.KV_TABLE) {
+        const kvTable = new KeyValue(process.env.KV_TABLE);
+        await kvTable
+          .remove({ repoId: "system", keyId: `activeJob:${this.jobId}` })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    const billedDuration =
+      fullJob.agentEnvLoaded === true
+        ? await computeRecursiveStepsBilledMs({
+            jobId: this.jobId,
+            stepsTable: StepsTable,
+            fallbackTxNumber: fullJob.txNumber,
+            forFailureOrTimeout: true,
+          })
+        : 0;
+
     await JobsTable.updateStatus({
       id: this.id,
       jobId: this.jobId,
-      status: "started",
-      logStreams: job?.logStreams
-        ? this.logStream
-          ? [...job.logStreams, this.logStream]
-          : job.logStreams
-        : this.logStream
-        ? [this.logStream]
-        : [],
+      status: "failed",
+      result: reason,
+      billedDuration,
+      maxAttempts: 1,
     });
-    await this.run();
+    if (process.env.KV_TABLE) {
+      const kvTable = new KeyValue(process.env.KV_TABLE);
+      await kvTable
+        .remove({ repoId: "system", keyId: `activeJob:${this.jobId}` })
+        .catch(() => {});
+    }
+    if (billedDuration > 0) {
+      await charge({
+        id: this.id,
+        billedDuration,
+        jobId: this.jobId,
+        chargeAuthToken: computeChargeAuthToken({
+          id: this.id,
+          jobId: this.jobId,
+          billedDuration,
+          isRecursive: true,
+        }),
+        isRecursive: true,
+      });
+    }
   }
 
   public async run(): Promise<void> {
     if (this.jobId === undefined)
       throw new Error("Error: Sequencer: run: jobId is undefined");
     const JobsTable = new Jobs(this.jobsTable);
+    const authJob = await verifyJobAuthorization({
+      id: this.id,
+      jobId: this.jobId,
+      jobsTable: JobsTable,
+    });
+    if (
+      authJob === undefined ||
+      typeof authJob.filename !== "string" ||
+      !authJob.filename.includes("/recursiveProof.")
+    ) {
+      console.error("Sequencer: run: unauthorized, missing, or non-recursive job", {
+        id: this.id,
+        jobId: this.jobId,
+      });
+      return;
+    }
     let shouldRun: boolean = true;
     let counter = 0;
     let iterationStartTime = Date.now();
@@ -247,15 +560,12 @@ export class Sequencer {
         iterationStartTime = Date.now();
         shouldRun = await this.runIteration();
         if (counter % 4 === 0) await this.checkHealth();
+        counter++;
       } catch (error: any) {
         console.error("Error: Sequencer: run: iteration", error);
         shouldRun = false;
 
-        await JobsTable.updateStatus({
-          id: this.id,
-          jobId: this.jobId,
-          status: "failed",
-        });
+        await this.failAndBillRecursiveJob("sequencer: iteration error");
       }
     }
     if (shouldRun) {
@@ -263,7 +573,10 @@ export class Sequencer {
         id: this.id,
         jobId: this.jobId,
       });
-      console.log("Sequencer: run: job", job);
+      console.log(
+        "Sequencer: run: job",
+        job ? stripInternalJobFields(job) : undefined
+      );
       if (job === undefined) throw new Error("job not found");
       if (job.timeCreated === undefined) {
         console.error("Sequencer: run: job.timeStarted is undefined");
@@ -287,22 +600,21 @@ export class Sequencer {
           "Sequencer: run: job is too old, exiting, jobId:",
           this.jobId
         );
-        if (this.jobId !== undefined) {
-          const JobsTable = new Jobs(this.jobsTable);
-          await JobsTable.updateStatus({
-            id: this.id,
-            jobId: this.jobId,
-            status: "failed",
-          });
-        }
+        await this.failAndBillRecursiveJob("sequencer: job timed out");
         return;
       }
+      const nextRunToken = computeSequencerInternalToken({
+        task: "run",
+        id: this.id,
+        jobId: this.jobId,
+      });
       await callLambda(
         "sequencer",
         JSON.stringify({
           task: "run",
           id: this.id,
           jobId: this.jobId,
+          sequencerAuthToken: nextRunToken,
         })
       );
       // TODO: check that the sequencer is actually restarted
@@ -526,13 +838,24 @@ export class Sequencer {
               }
             );
             try {
-              
+              const retryStepChain = chainName(stepData.chain);
+              if (retryStepChain === undefined) {
+                throw new Error(
+                  `Unsupported step chain: ${String(stepData.chain)}`
+                );
+              }
+              const retryEnvToken = computeEnvCapabilityToken({
+                id: this.id,
+                jobId: this.jobId,
+                developer: stepData.developer,
+                repo: stepData.repo,
+              });
               await callLambda(
-                "step-" + chainName(stepData.chain),
-                JSON.stringify({ stepData }),
+                "step-" + retryStepChain,
+                JSON.stringify({ stepData, envToken: retryEnvToken }),
                 stepData3.attempts + 1
               );
-              
+
               await sleep(1000);
             } catch (error: any) {
               console.error("Error: Sequencer: checkHealth:", error);
@@ -568,25 +891,7 @@ export class Sequencer {
     const JobsTable = new Jobs(this.jobsTable);
 
     try {
-      let results = await ProofsTable.queryData("jobId = :id", {
-        ":id": this.jobId,
-      });
-
-      if (results === undefined) {
-        console.error("Sequencer: runIteration: results is undefined");
-        return true;
-      }
-
-      if (results.length === undefined) {
-        console.error("Sequencer: runIteration: results.length is undefined");
-        return true;
-      }
-
-      if (results.length === 0) {
-        //console.log("Sequencer: run: no finished results");
-        return true;
-      }
-
+      // L3: Always check job terminal status BEFORE returning early when results.length === 0
       const job = await JobsTable.get({
         id: this.id,
         jobId: this.jobId,
@@ -603,7 +908,26 @@ export class Sequencer {
       }
       if (Date.now() - job.timeCreated > this.MAX_JOB_TIME) {
         console.error("Sequencer: run: job is too old, exiting");
+        await this.failAndBillRecursiveJob("sequencer: job timed out");
         return false;
+      }
+
+      let results = await ProofsTable.queryData("jobId = :id", {
+        ":id": this.jobId,
+      });
+
+      if (results === undefined) {
+        console.error("Sequencer: runIteration: results is undefined");
+        return true;
+      }
+
+      if (results.length === undefined) {
+        console.error("Sequencer: runIteration: results.length is undefined");
+        return true;
+      }
+
+      if (results.length === 0) {
+        return true;
       }
 
       if (results.length === 1) {
@@ -618,14 +942,17 @@ export class Sequencer {
           console.log("Sequencer: run: result is undefined, exiting");
           return true;
         }
+        // CRITICAL-4: Verify step ownership matches job before trusting result/billing
+        if (
+          result.id !== this.id ||
+          result.developer !== job.developer ||
+          result.repo !== job.repo
+        ) {
+          throw new Error("step ownership mismatch");
+        }
         if (result.result === undefined) throw new Error("result is undefined");
 
         if (job.txNumber !== result.origins?.length) {
-          /*
-        console.log(
-          "final result check: jobData length does not match origins length, exiting"
-        );
-        */
           return true;
         }
         for (let i = 0; i < result.origins?.length; i++)
@@ -634,16 +961,19 @@ export class Sequencer {
             undefined
           )
             throw new Error(`origin ${i} not found`);
-        //console.log("Sequencer: run: final result", result);
-        const billedDuration =
-          (result.billedDuration ?? 0) +
-          (result.timeFinished ?? 0) -
-          (result.timeStarted ?? 0);
-        await charge({
-          id: this.id,
-          billedDuration,
-          jobId: this.jobId,
-        });
+        const rawStepElapsed = Math.min(
+          300_000,
+          Math.max(0, (result.timeFinished ?? 0) - (result.timeStarted ?? 0))
+        );
+        const maxRecursiveMs = Math.min(
+          64 * 300_000,
+          Math.max(1, 2 * job.txNumber - 1) * 300_000
+        );
+        const billedDuration = Math.min(
+          maxRecursiveMs,
+          Math.max(1, (result.billedDuration ?? 0) + rawStepElapsed)
+        );
+        // C3: Persist terminal status BEFORE invoking charge with trusted chargeAuthToken
         await JobsTable.updateStatus({
           id: this.id,
           jobId: this.jobId,
@@ -652,6 +982,25 @@ export class Sequencer {
           billedDuration,
           maxAttempts: Math.max(result.attempts, result.maxAttempts),
           logStreams: [...(job.logStreams ?? []), ...(result.logStreams ?? [])],
+        });
+        if (process.env.KV_TABLE) {
+          const kvTable = new KeyValue(process.env.KV_TABLE);
+          await kvTable
+            .remove({ repoId: "system", keyId: `activeJob:${this.jobId}` })
+            .catch(() => {});
+        }
+        const chargeAuthToken = computeChargeAuthToken({
+          id: this.id,
+          jobId: this.jobId,
+          billedDuration,
+          isRecursive: true,
+        });
+        await charge({
+          id: this.id,
+          billedDuration,
+          jobId: this.jobId,
+          chargeAuthToken,
+          isRecursive: true,
         });
         await StepsTable.remove({
           jobId: this.jobId,
@@ -662,7 +1011,11 @@ export class Sequencer {
           stepId: resultMetadata.stepId,
         });
         if (job.filename !== undefined) {
-          const file = new S3File(process.env.BUCKET!, job.filename);
+          const safeFilename = assertSafeJobPayloadKey(
+            job.developer,
+            job.filename
+          );
+          const file = new S3File(process.env.BUCKET!, safeFilename);
           await file.remove();
         } else console.error("Sequencer: run: job.filename is undefined");
         console.log("Sequencer: run: final result written");
@@ -715,30 +1068,36 @@ export class Sequencer {
           status: "used",
           requiredStatus: "finished",
         });
-        if (updatedStep1 === undefined)
-          console.log("Sequencer: run: updateStatus operation failed");
-        else if (updatedStep1.stepStatus !== "used")
+        if (updatedStep1 === undefined || updatedStep1.stepStatus !== "used") {
           console.log(
-            "Sequencer: run: updateStatus update failed, current status:",
-            updatedStep1.stepId,
-            updatedStep1.stepStatus
+            "Sequencer: run: updateStatus step1 lock failed",
+            updatedStep1?.stepId,
+            updatedStep1?.stepStatus
           );
-        else stepResults.push(results[matches[i].first]);
+          continue;
+        }
         const updatedStep2 = await StepsTable.updateStatus({
           jobId: this.jobId,
           stepId: results[matches[i].second].stepId,
           status: "used",
           requiredStatus: "finished",
         });
-        if (updatedStep2 === undefined)
-          console.log("Sequencer: run: updateStatus operation failed");
-        else if (updatedStep2.stepStatus !== "used")
+        if (updatedStep2 === undefined || updatedStep2.stepStatus !== "used") {
           console.log(
-            "Sequencer: run: updateStatus update failed, current status:",
-            updatedStep2.stepId,
-            updatedStep2.stepStatus
+            "Sequencer: run: updateStatus step2 lock failed, reverting step1",
+            updatedStep2?.stepId,
+            updatedStep2?.stepStatus
           );
-        else stepResults.push(results[matches[i].second]);
+          await StepsTable.updateStatus({
+            jobId: this.jobId,
+            stepId: results[matches[i].first].stepId,
+            status: "finished",
+            requiredStatus: "used",
+          });
+          continue;
+        }
+        stepResults.push(results[matches[i].first]);
+        stepResults.push(results[matches[i].second]);
       }
 
       if (stepResults.length === 0) {
@@ -828,13 +1187,21 @@ export class Sequencer {
           )
             throw new Error(`time is undefined`);
           else {
-            const billedDuration =
+            const step1Elapsed = Math.min(
+              300_000,
+              Math.max(0, step1.timeFinished - step1.timeStarted)
+            );
+            const step2Elapsed = Math.min(
+              300_000,
+              Math.max(0, step2.timeFinished - step2.timeStarted)
+            );
+            const billedDuration = Math.min(
+              64 * 300_000,
               (step1.billedDuration ?? 0) +
-              (step2.billedDuration ?? 0) +
-              step1.timeFinished -
-              step1.timeStarted +
-              step2.timeFinished -
-              step2.timeStarted;
+                (step2.billedDuration ?? 0) +
+                step1Elapsed +
+                step2Elapsed
+            );
             const maxAttempts = Math.max(
               step1.attempts,
               step1.maxAttempts,
@@ -866,11 +1233,47 @@ export class Sequencer {
               ],
             };
             try {
+              const mergeStepChain = chainName(chain);
+              if (mergeStepChain === undefined) {
+                throw new Error(`Unsupported step chain: ${String(chain)}`);
+              }
+              const mergeEnvToken = computeEnvCapabilityToken({
+                id: this.id,
+                jobId: this.jobId,
+                developer,
+                repo,
+              });
+              const mergeLifecycleToken = computeBrokerToken({
+                scope: "step-lifecycle",
+                id: this.id,
+                jobId: this.jobId,
+                stepId,
+                developer,
+                repo,
+                chain,
+              });
+              const mergeBrokerToken = computeBrokerToken({
+                scope: "cloud",
+                id: this.id,
+                jobId: this.jobId,
+                stepId,
+                developer,
+                repo,
+                chain,
+              });
               await StepsTable.create(stepData);
-              await callLambda(
-                "step-" + chainName(chain),
-                JSON.stringify({ stepData })
+              const invoked = await callLambda(
+                "step-" + mergeStepChain,
+                JSON.stringify({
+                  stepData,
+                  envToken: mergeEnvToken,
+                  lifecycleToken: mergeLifecycleToken,
+                  brokerToken: mergeBrokerToken,
+                })
               );
+              if (!invoked) {
+                throw new Error(`Failed to invoke step-${mergeStepChain}`);
+              }
               console.log(
                 `Sequencer: run: started merging ${
                   stepData.origins?.length
@@ -910,11 +1313,7 @@ export class Sequencer {
       return true;
     } catch (error: any) {
       console.error("Error: Sequencer: runIteration", error);
-      await JobsTable.updateStatus({
-        id: this.id,
-        jobId: this.jobId,
-        status: "failed",
-      });
+      await this.failAndBillRecursiveJob("sequencer: iteration error");
       return false;
     }
   }
@@ -941,6 +1340,6 @@ export class Sequencer {
       job.logs = logs;
       job.isFullLog = isFullLog;
     }
-    return job;
+    return stripInternalJobFields(job);
   }
 }

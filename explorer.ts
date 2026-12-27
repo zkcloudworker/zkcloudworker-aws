@@ -1,4 +1,4 @@
-import { Handler, Context, Callback } from "aws-lambda";
+import { Context } from "aws-lambda";
 import { Sequencer } from "./src/api/sequencer.js";
 import { Jobs } from "./src/table/jobs.js";
 import { JobData } from "@silvana-one/prover";
@@ -7,6 +7,10 @@ import { Workers } from "./src/table/workers.js";
 import { getBalance, getBalances } from "./src/table/balance.js";
 import { rateLimit, initializeRateLimiter } from "./src/api/rate-limit.js";
 import { Deployments } from "./src/table/deployments.js";
+import {
+  stripInternalJobFields,
+  timingSafeStringEqual,
+} from "./src/api/job-auth.js";
 const DEPLOYMENTS_TABLE = process.env.DEPLOYMENTS_TABLE!;
 
 initializeRateLimiter({
@@ -38,27 +42,32 @@ interface AgentRequest {
   repo: string;
 }
 
-const EXPLORER_API_KEY = process.env.EXPLORER_API_KEY!;
+const EXPLORER_API_KEY = process.env.EXPLORER_API_KEY;
 
-const api: Handler = async (
-  event: any,
-  context: Context,
-  callback: Callback
-) => {
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Credentials": true,
+};
+
+const api = async (event: any, _context: Context) => {
   const ip = event?.requestContext?.identity?.sourceIp ?? "no-ip";
   try {
+    if (!EXPLORER_API_KEY || EXPLORER_API_KEY.trim() === "") {
+      console.error("explorer: EXPLORER_API_KEY is not configured");
+      return {
+        statusCode: 500,
+        headers: CORS_HEADERS,
+        body: "error: service misconfigured",
+      };
+    }
     const body = JSON.parse(event.body);
-    if (body?.auth !== EXPLORER_API_KEY) {
-      console.error("explorer: wrong api key", ip, event);
-      callback(null, {
+    if (!timingSafeStringEqual(body?.auth, EXPLORER_API_KEY)) {
+      console.error("explorer: wrong api key", { ip });
+      return {
         statusCode: 400,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Credentials": true,
-        },
+        headers: CORS_HEADERS,
         body: "error: wrong api key",
-      });
-      return;
+      };
     }
     if (
       await rateLimit({
@@ -67,15 +76,11 @@ const api: Handler = async (
       })
     ) {
       console.error("explorer rate limit", ip);
-      callback(null, {
+      return {
         statusCode: 200,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Credentials": true,
-        },
+        headers: CORS_HEADERS,
         body: "error: rate limit exceeded",
-      });
-      return;
+      };
     }
 
     if (body && body.command) {
@@ -83,49 +88,39 @@ const api: Handler = async (
       console.log("explorer: command", command, data);
 
       switch (command) {
-        case "balance":
+        case "balance": {
           if (!data) throw new Error("No data");
           const { id } = data as BalanceRequest;
           const balance = await getBalance(id);
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: balance.toString(),
-          });
-          return;
+          };
+        }
 
-        case "balances":
+        case "balances": {
           const balances = await getBalances();
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: JSON.stringify({ balances }, null, 2),
-          });
-          return;
+          };
+        }
 
         case "queryBilling": {
           const jobsTable = new Jobs(process.env.JOBS_TABLE!);
           if (!data) throw new Error("No data");
           const { id } = data as BalanceRequest;
           const billingResult = await jobsTable.queryBilling(id);
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body:
               billingResult === undefined
                 ? "error"
                 : JSON.stringify(billingResult, null, 2) ?? "error",
-          });
-          return;
+          };
         }
 
         case "deployments": {
@@ -136,18 +131,14 @@ const api: Handler = async (
             developer,
             repo,
           });
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body:
               deployments === undefined
                 ? "error"
                 : JSON.stringify(deployments, null, 2) ?? "error",
-          });
-          return;
+          };
         }
 
         case "agent": {
@@ -158,32 +149,24 @@ const api: Handler = async (
             developer,
             repo,
           });
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body:
               result === undefined
                 ? "error"
                 : JSON.stringify(result, null, 2) ?? "error",
-          });
-          return;
+          };
         }
 
         case "agents": {
           const workersTable = new Workers(process.env.WORKERS_TABLE!);
           const agents = await workersTable.scan();
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: JSON.stringify({ agents }, null, 2),
-          });
-          return;
+          };
         }
 
         case "jobResult": {
@@ -191,15 +174,11 @@ const api: Handler = async (
           const { id, jobId, includeLogs } = data as JobResultRequest;
           if (jobId === undefined) {
             console.error("No jobId");
-            callback(null, {
+            return {
               statusCode: 200,
-              headers: {
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Credentials": true,
-              },
+              headers: CORS_HEADERS,
               body: "error: No jobId",
-            });
-            return;
+            };
           }
           const sequencer = new Sequencer({
             jobsTable: process.env.JOBS_TABLE!,
@@ -209,15 +188,11 @@ const api: Handler = async (
             jobId,
           });
           const jobResult = await sequencer.getJobStatus(includeLogs ?? false);
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: JSON.stringify(jobResult, null, 2) ?? "error",
-          });
-          return;
+          };
         }
 
         case "job": {
@@ -225,15 +200,11 @@ const api: Handler = async (
           const { jobId, includeLogs } = data as JobResultRequest;
           if (jobId === undefined) {
             console.error("No jobId");
-            callback(null, {
+            return {
               statusCode: 200,
-              headers: {
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Credentials": true,
-              },
+              headers: CORS_HEADERS,
               body: "error: No jobId",
-            });
-            return;
+            };
           }
           console.log("jobId", jobId);
           const JobsTable = new Jobs(process.env.JOBS_TABLE!);
@@ -245,20 +216,16 @@ const api: Handler = async (
             "",
             "JobIdIndex"
           );
-          console.log("jobs", jobs);
+          console.log("jobs", jobs.map(stripInternalJobFields));
           if (jobs.length < 1) {
             console.error("No jobId");
-            callback(null, {
+            return {
               statusCode: 200,
-              headers: {
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Credentials": true,
-              },
+              headers: CORS_HEADERS,
               body: "error: No such job",
-            });
-            return;
+            };
           }
-          const job = jobs[0];
+          const job = stripInternalJobFields(jobs[0]);
 
           if (includeLogs) {
             const { logs, isFullLog } = await getLogs([
@@ -267,51 +234,37 @@ const api: Handler = async (
             job.logs = logs;
             job.isFullLog = isFullLog;
           }
-          callback(null, {
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: JSON.stringify(job, null, 2) ?? "error",
-          });
-          return;
+          };
         }
 
         default:
-          console.error("explorer: wrong command", body);
-          callback(null, {
+          console.error("explorer: wrong command", { command });
+          return {
             statusCode: 200,
-            headers: {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Credentials": true,
-            },
+            headers: CORS_HEADERS,
             body: "error: wrong command",
-          });
-          return;
+          };
       }
     }
 
-    callback(null, {
+    return {
       statusCode: 400,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Credentials": true,
-      },
+      headers: CORS_HEADERS,
       body: "error: wrong payload",
-    });
+    };
   } catch (error: any) {
     console.error("explorer: catch", error.toString());
-    callback(null, {
+    return {
       statusCode: 200,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Credentials": true,
-      },
+      headers: CORS_HEADERS,
       body:
         "error: " +
         (error?.message ? String(error.message) : "unknown error 27"),
-    });
+    };
   }
 };
 

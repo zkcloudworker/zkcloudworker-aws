@@ -1,90 +1,270 @@
-import { Handler } from "aws-lambda";
+import type { Context } from "aws-lambda";
 import { TaskData, makeString } from "@silvana-one/prover";
 import { Tasks } from "./src/table/tasks.js";
-import { getSystemDataByKey, saveSystemDataByKey } from "./src/table/kv.js";
+import {
+  getSystemDataByKey,
+  KeyValue,
+  saveSystemDataByKey,
+} from "./src/table/kv.js";
+import { Jobs } from "./src/table/jobs.js";
 import { createExecuteJob } from "./src/api/execute.js";
 import { processIncomingPayments } from "./src/mina/payments.js";
-// import { restartNatsServer } from "./src/publish/restart";
+import { charge, getBalance } from "./src/table/balance.js";
+import { isSupportedChain } from "./src/api/chain.js";
+import {
+  computeChargeAuthToken,
+  InternalJobData,
+} from "./src/api/job-auth.js";
+
 const TASKS_TABLE = process.env.TASKS_TABLE!;
 
-export const check: Handler = async () => {
+// CRITICAL-4: Sweep stale started jobs (e.g., process.exit(0) free-compute evasion or Lambda OOM/timeout)
+async function sweepStaleActiveJobs(): Promise<void> {
+  const kvTableName = process.env.KV_TABLE;
+  const jobsTableName = process.env.JOBS_TABLE;
+  if (!kvTableName || !jobsTableName) return;
+
+  const kvTable = new KeyValue(kvTableName);
+  const jobsTable = new Jobs(jobsTableName);
+  const activeRows = await kvTable.queryData(
+    "repoId = :sys AND begins_with(keyId, :prefix)",
+    { ":sys": "system", ":prefix": "activeJob:" }
+  );
+  const now = Date.now();
+  for (const row of activeRows) {
+    try {
+      const entry = JSON.parse(row.valueJSON) as {
+        id?: string;
+        jobId?: string;
+        timeStarted?: number;
+        timeoutMs?: number;
+        penaltyMs?: number;
+        isRecursive?: boolean;
+      };
+      const timeoutMs =
+        typeof entry.timeoutMs === "number" && entry.timeoutMs > 0
+          ? entry.timeoutMs
+          : 17 * 60 * 1000;
+      if (
+        !entry.id ||
+        !entry.jobId ||
+        typeof entry.timeStarted !== "number"
+      ) {
+        await kvTable.remove({ repoId: "system", keyId: row.keyId });
+        continue;
+      }
+      if (now - entry.timeStarted <= timeoutMs) continue;
+
+      const job = (await jobsTable.get({
+        id: entry.id,
+        jobId: entry.jobId,
+      })) as InternalJobData | undefined;
+      if (job && job.chargedAt === undefined) {
+        const penaltyMs =
+          typeof entry.penaltyMs === "number" && entry.penaltyMs > 0
+            ? Math.ceil(entry.penaltyMs)
+            : 900_000;
+        const isRecursive = entry.isRecursive === true;
+        if (job.jobStatus === "started") {
+          const billMs = job.agentEnvLoaded === true ? penaltyMs : 0;
+          console.warn("tasks: finalizing stale/abruptly terminated job", {
+            id: entry.id,
+            jobId: entry.jobId,
+            billMs,
+            isRecursive,
+          });
+          await jobsTable.updateStatus({
+            id: entry.id,
+            jobId: entry.jobId,
+            status: "failed",
+            result: "error: job terminated without reporting completion",
+            billedDuration: billMs,
+            maxAttempts: 1,
+          });
+          if (billMs > 0) {
+            await charge({
+              id: entry.id,
+              billedDuration: billMs,
+              jobId: entry.jobId,
+              chargeAuthToken: computeChargeAuthToken({
+                id: entry.id,
+                jobId: entry.jobId,
+                billedDuration: billMs,
+                isRecursive,
+              }),
+              isRecursive,
+            });
+          }
+        } else if (job.jobStatus === "failed" && job.agentEnvLoaded === true) {
+          // CRITICAL-5: Catch any failed active job where untrusted code ran but charge was skipped
+          const billMs =
+            typeof job.billedDuration === "number" &&
+            Number.isFinite(job.billedDuration) &&
+            job.billedDuration > 0
+              ? Math.ceil(job.billedDuration)
+              : penaltyMs;
+          if (
+            typeof job.billedDuration !== "number" ||
+            job.billedDuration <= 0
+          ) {
+            await jobsTable.updateStatus({
+              id: entry.id,
+              jobId: entry.jobId,
+              status: "failed",
+              result: job.result ?? "error: failed after loading agent env",
+              billedDuration: billMs,
+              maxAttempts: 1,
+            });
+          }
+          await charge({
+            id: entry.id,
+            billedDuration: billMs,
+            jobId: entry.jobId,
+            chargeAuthToken: computeChargeAuthToken({
+              id: entry.id,
+              jobId: entry.jobId,
+              billedDuration: billMs,
+              isRecursive,
+            }),
+            isRecursive,
+          });
+        }
+      }
+      await kvTable.remove({ repoId: "system", keyId: row.keyId });
+    } catch (err) {
+      console.error("sweepStaleActiveJobs entry error:", {
+        keyId: row.keyId,
+        err,
+      });
+    }
+  }
+}
+
+export const check = async (_event?: any, _context?: Context) => {
   try {
-    //await restartNatsServer();
-    await processIncomingPayments();
     const time = Date.now();
     const handlerId = makeString(20);
     const invocation = await getSystemDataByKey("tasks.invocation");
     if (invocation !== undefined) {
-      const { timeStarted, handlerId } = JSON.parse(invocation);
+      const { timeStarted: prevTimeStarted, handlerId: prevHandlerId } =
+        JSON.parse(invocation);
 
-      if (Date.now() - timeStarted < 1000 * 60) {
+      if (Date.now() - prevTimeStarted < 1000 * 60) {
         console.error(
           "task handler is already running, detected double invocation, exiting",
-          { timeStarted, handlerId, time }
+          { prevTimeStarted, prevHandlerId, time }
         );
         return 200;
       }
-
-      await saveSystemDataByKey(
-        "tasks.invocation",
-        JSON.stringify({ timeStarted: time, handlerId })
-      );
     }
+
+    await saveSystemDataByKey(
+      "tasks.invocation",
+      JSON.stringify({ timeStarted: time, handlerId })
+    );
+
+    const invocation2 = await getSystemDataByKey("tasks.invocation");
+    if (invocation2 !== undefined) {
+      const { timeStarted: recordedTimeStarted, handlerId: handlerId2 } =
+        JSON.parse(invocation2);
+
+      if (handlerId !== handlerId2 || recordedTimeStarted !== time) {
+        console.error(
+          "task handler is already running, detected double invocation (handlerId or time mismatch), exiting",
+          { recordedTimeStarted, time, handlerId, handlerId2 }
+        );
+        return 200;
+      }
+    }
+
+    // Run payment ingestion and stale-job billing sweep AFTER acquiring the invocation lock
+    await processIncomingPayments();
+    await sweepStaleActiveJobs();
+
     const table = new Tasks(TASKS_TABLE);
     const data: TaskData[] = await table.scan();
     const count: number = data?.length ?? 0;
-    const invocation2 = await getSystemDataByKey("tasks.invocation");
-    if (invocation2 !== undefined) {
-      const { timeStarted, handlerId: handlerId2 } = JSON.parse(invocation2);
-
-      if (handlerId !== handlerId2 || timeStarted !== time) {
-        console.error(
-          "task handler is already running, detected double invocation (handlerId or time mismatch), exiting",
-          { timeStarted, time, handlerId, handlerId2 }
-        );
-        return 200;
-      }
-    }
 
     if (count > 0) {
       console.log("count", count);
-      let i: number;
-      const time = Date.now();
-      for (i = 0; i < count; i++) {
-        const startTime = data[i].startTime;
-        if (startTime !== undefined && startTime < time) continue;
-        console.log("item", i, ":", data[i]);
+      const now = Date.now();
+      for (let i = 0; i < count; i++) {
+        const taskItem = data[i];
+        const startTime = taskItem.startTime;
+        if (startTime !== undefined && startTime > now) continue;
+        console.log("item", i, ":", {
+          id: taskItem.id,
+          taskId: taskItem.taskId,
+          developer: taskItem.developer,
+          repo: taskItem.repo,
+          task: taskItem.task,
+          chain: taskItem.chain,
+          attempts: taskItem.attempts,
+        });
 
-        if (data[i].timeCreated + 4 * 60 * 60 * 1000 < time) {
-          if (data[i].task !== "txTask")
-            console.error("Removing stuck task", data[i]);
-          await table.remove({ id: data[i].id, taskId: data[i].taskId });
-        } else if (data[i].attempts > (data[i].maxAttempts ?? 5)) {
-          if (data[i].task !== "txTask")
-            console.error("Removing task exceeding max attempts", data[i]);
-          await table.remove({ id: data[i].id, taskId: data[i].taskId });
+        if (taskItem.timeCreated + 4 * 60 * 60 * 1000 < now) {
+          if (taskItem.task !== "txTask")
+            console.error("Removing stuck task", {
+              id: taskItem.id,
+              taskId: taskItem.taskId,
+            });
+          await table.remove({ id: taskItem.id, taskId: taskItem.taskId });
+        } else if (taskItem.attempts > (taskItem.maxAttempts ?? 5)) {
+          if (taskItem.task !== "txTask")
+            console.error("Removing task exceeding max attempts", {
+              id: taskItem.id,
+              taskId: taskItem.taskId,
+            });
+          await table.remove({ id: taskItem.id, taskId: taskItem.taskId });
+        } else if (!isSupportedChain(taskItem.chain)) {
+          console.error("Skipping task for unsupported chain", {
+            id: taskItem.id,
+            taskId: taskItem.taskId,
+            chain: taskItem.chain,
+          });
+          await table.remove({ id: taskItem.id, taskId: taskItem.taskId });
         } else {
-          await table.increaseAttempts(data[i]);
+          const balance = await getBalance(taskItem.id);
+          if (balance <= 0) {
+            console.error("Skipping task due to low balance", {
+              id: taskItem.id,
+              taskId: taskItem.taskId,
+              balance,
+            });
+            continue;
+          }
+          await table.increaseAttempts(taskItem);
           console.log(
             "Executing task",
-            data[i].task,
-            data[i].taskId,
+            taskItem.task,
+            taskItem.taskId,
             "for",
-            data[i].id,
+            taskItem.id,
             "at",
-            time
+            now
           );
           await createExecuteJob({
             command: "task",
-            data: { ...data[i], transactions: [] },
+            data: {
+              id: taskItem.id,
+              developer: taskItem.developer,
+              repo: taskItem.repo,
+              task: taskItem.task,
+              taskId: taskItem.taskId,
+              userId: taskItem.userId,
+              args: taskItem.args,
+              metadata: taskItem.metadata,
+              chain: taskItem.chain,
+              transactions: [],
+            },
           });
         }
       }
     }
 
     return 200;
-  } catch (error) {
-    console.error("catch", (<any>error).toString());
+  } catch (error: any) {
+    console.error("catch", error?.toString?.() ?? String(error));
     return 200;
   }
 };

@@ -8,6 +8,8 @@ export async function charge(params: {
   id: string;
   billedDuration: number;
   jobId: string;
+  chargeAuthToken?: string;
+  isRecursive?: boolean;
 }): Promise<void> {
   await callLambda("charge", JSON.stringify(params));
 }
@@ -18,6 +20,12 @@ export async function chargeInternal(params: {
 }): Promise<void> {
   const { id, amount } = params;
   if (!BALANCE_TABLE) throw new Error("BALANCE_TABLE is not defined");
+  if (typeof id !== "string" || id.length === 0) {
+    throw new Error("chargeInternal: invalid id");
+  }
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error(`chargeInternal: invalid amount ${amount}`);
+  }
   const balance = new Workers(BALANCE_TABLE);
   await balance.charge({ id, amount });
 }
@@ -28,6 +36,12 @@ export async function topup(params: {
 }): Promise<void> {
   const { id, amount } = params;
   if (!BALANCE_TABLE) throw new Error("BALANCE_TABLE is not defined");
+  if (typeof id !== "string" || id.length === 0) {
+    throw new Error("topup: invalid id");
+  }
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error(`topup: invalid amount ${amount}`);
+  }
   const balance = new Workers(BALANCE_TABLE);
   await balance.topup({ id, amount });
 }
@@ -69,7 +83,7 @@ export async function createAccount(params: {
 class Workers extends Table<BalanceData> {
   async charge(params: { id: string; amount: number }): Promise<void> {
     const { id, amount } = params;
-    await this.updateData(
+    const updated = await this.updateData(
       {
         id,
       },
@@ -83,35 +97,39 @@ class Workers extends Table<BalanceData> {
         ":b": -amount,
         ":c": 1,
       },
-      "SET #T = :t ADD #C :c, #B :b"
+      "SET #T = :t ADD #C :c, #B :b",
+      undefined,
+      "ALL_NEW",
+      true
     );
+    if (updated === undefined) {
+      throw new Error(`Failed to charge balance for ${id}`);
+    }
   }
 
   async topup(params: { id: string; amount: number }): Promise<void> {
     const { id, amount } = params;
-    const item = await this.get({ id });
-    if (item)
-      await this.updateData(
-        {
-          id,
-        },
-        {
-          "#T": "timeUpdated",
-          "#C": "countUpdated",
-          "#B": "balance",
-        },
-        {
-          ":t": Date.now(),
-          ":b": amount,
-          ":c": 1,
-        },
-        "SET #T = :t ADD #C :c, #B :b"
-      );
-    else
-      await this.create({
-        balance: amount,
-        timeUpdated: Date.now(),
-        countUpdated: 1,
-      } as BalanceData);
+    const updated = await this.updateData(
+      {
+        id,
+      },
+      {
+        "#T": "timeUpdated",
+        "#C": "countUpdated",
+        "#B": "balance",
+      },
+      {
+        ":t": Date.now(),
+        ":b": amount,
+        ":c": 1,
+      },
+      "SET #T = :t ADD #C :c, #B :b",
+      undefined,
+      "ALL_NEW",
+      true
+    );
+    if (updated === undefined) {
+      throw new Error(`Failed to topup balance for ${id}`);
+    }
   }
 }

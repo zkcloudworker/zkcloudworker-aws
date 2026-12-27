@@ -1,11 +1,11 @@
 {
   "compilerOptions": {
     "outDir": "./dist",
-    "baseUrl": ".", 
-    "target": "ESNext", 
-    "module": "nodenext", 
-    "moduleResolution": "nodenext", 
-    "esModuleInterop": true, 
+    "target": "ESNext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "esModuleInterop": true,
 
     "experimentalDecorators": true, 
     "emitDecoratorMetadata": true, 
@@ -13,7 +13,6 @@
 
     "strict": true, 
     "strictPropertyInitialization": false,
-    "importHelpers": true, 
     "declaration": true, 
     "noEmitOnError": false, 
     "sourceMap": true,
