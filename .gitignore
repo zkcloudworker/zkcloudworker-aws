@@ -30,3 +30,7 @@ cache/
 cache-*/
 data/
 env*.json
+
+logs/
+plans/
+data/

@@ -2,6 +2,10 @@ org: dfstio
 app: zkcloudworker
 service: zkcloudworker
 
+stages:
+  default:
+    observability: false
+
 plugins:
   - serverless-prune-plugin
   - "@digitalmaas/serverless-plugin-lambda-dead-letter"
