@@ -24,10 +24,11 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test .test-dist/tests/host.test.js && rm -rf .test-dist",
-    "deploy": ": ${AWS_ACCESS_KEY_ID:?run it through with-key} && serverless deploy",
-    "build": ": ${AWS_ACCESS_KEY_ID:?run it through with-key} && serverless package",
-    "info": ": ${AWS_ACCESS_KEY_ID:?run it through with-key} && serverless info",
-    "org": ": ${AWS_ACCESS_KEY_ID:?run it through with-key} && serverless --org=dfstio"
+    "deploy": "serverless deploy --aws-profile zkcloudworker",
+    "build": "serverless package --aws-profile zkcloudworker",
+    "info": "serverless info --aws-profile zkcloudworker",
+    "org": "serverless --org=dfstio --aws-profile zkcloudworker",
+    "profile": "serverless config credentials --provider aws --key ACCESS_KEY --secret SECRET_KEY --profile zkcloudworker --overwrite"
   },
   "devDependencies": {
     "@digitalmaas/serverless-plugin-lambda-dead-letter": "^1.0.0",
