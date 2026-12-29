@@ -1,4 +1,6 @@
 import type { Context } from "aws-lambda";
+import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { marshall } from "@aws-sdk/util-dynamodb";
 import { TaskData, makeString } from "@silvana-one/prover";
 import { Tasks } from "./src/table/tasks.js";
 import {
@@ -13,13 +15,15 @@ import { charge, getBalance } from "./src/table/balance.js";
 import { isSupportedChain } from "./src/api/chain.js";
 import {
   computeChargeAuthToken,
+  DEAD_WORKER_JOB_ERROR,
   InternalJobData,
+  WORKER_DEAD_JOB_TIMEOUT_MS,
 } from "./src/api/job-auth.js";
 
 const TASKS_TABLE = process.env.TASKS_TABLE!;
 
-// CRITICAL-4: Sweep stale started jobs (e.g., process.exit(0) free-compute evasion or Lambda OOM/timeout)
-async function sweepStaleActiveJobs(): Promise<void> {
+// Sweep stale started jobs whose container timed out or exited without reporting completion
+export async function sweepStaleActiveJobs(now: number = Date.now()): Promise<void> {
   const kvTableName = process.env.KV_TABLE;
   const jobsTableName = process.env.JOBS_TABLE;
   if (!kvTableName || !jobsTableName) return;
@@ -30,7 +34,6 @@ async function sweepStaleActiveJobs(): Promise<void> {
     "repoId = :sys AND begins_with(keyId, :prefix)",
     { ":sys": "system", ":prefix": "activeJob:" }
   );
-  const now = Date.now();
   for (const row of activeRows) {
     try {
       const entry = JSON.parse(row.valueJSON) as {
@@ -44,7 +47,7 @@ async function sweepStaleActiveJobs(): Promise<void> {
       const timeoutMs =
         typeof entry.timeoutMs === "number" && entry.timeoutMs > 0
           ? entry.timeoutMs
-          : 17 * 60 * 1000;
+          : WORKER_DEAD_JOB_TIMEOUT_MS;
       if (
         !entry.id ||
         !entry.jobId ||
@@ -66,34 +69,61 @@ async function sweepStaleActiveJobs(): Promise<void> {
             : 900_000;
         const isRecursive = entry.isRecursive === true;
         if (job.jobStatus === "started") {
-          const billMs = job.agentEnvLoaded === true ? penaltyMs : 0;
-          console.warn("tasks: finalizing stale/abruptly terminated job", {
-            id: entry.id,
-            jobId: entry.jobId,
-            billMs,
-            isRecursive,
-          });
-          await jobsTable.updateStatus({
-            id: entry.id,
-            jobId: entry.jobId,
-            status: "failed",
-            result: "error: job terminated without reporting completion",
-            billedDuration: billMs,
-            maxAttempts: 1,
-          });
-          if (billMs > 0) {
-            await charge({
+          let claimed = false;
+          try {
+            await jobsTable.client.send(
+              new UpdateItemCommand({
+                TableName: jobsTableName,
+                Key: marshall({ id: entry.id, jobId: entry.jobId }),
+                UpdateExpression: "SET #SF = :now",
+                ConditionExpression:
+                  "attribute_exists(id) AND attribute_exists(jobId) AND #S = :started AND attribute_not_exists(#SF) AND attribute_not_exists(chargedAt)",
+                ExpressionAttributeNames: {
+                  "#S": "jobStatus",
+                  "#SF": "staleFinalizedAt",
+                },
+                ExpressionAttributeValues: marshall({
+                  ":started": "started",
+                  ":now": now,
+                }),
+              })
+            );
+            claimed = true;
+          } catch (condErr: any) {
+            if (condErr?.name !== "ConditionalCheckFailedException") {
+              throw condErr;
+            }
+          }
+          if (claimed) {
+            const billMs = job.agentEnvLoaded === true ? penaltyMs : 0;
+            console.warn("tasks: finalizing stale/abruptly terminated job", {
               id: entry.id,
-              billedDuration: billMs,
               jobId: entry.jobId,
-              chargeAuthToken: computeChargeAuthToken({
-                id: entry.id,
-                jobId: entry.jobId,
-                billedDuration: billMs,
-                isRecursive,
-              }),
+              billMs,
               isRecursive,
             });
+            await jobsTable.updateStatus({
+              id: entry.id,
+              jobId: entry.jobId,
+              status: "failed",
+              result: DEAD_WORKER_JOB_ERROR,
+              billedDuration: billMs,
+              maxAttempts: 1,
+            });
+            if (billMs > 0) {
+              await charge({
+                id: entry.id,
+                billedDuration: billMs,
+                jobId: entry.jobId,
+                chargeAuthToken: computeChargeAuthToken({
+                  id: entry.id,
+                  jobId: entry.jobId,
+                  billedDuration: billMs,
+                  isRecursive,
+                }),
+                isRecursive,
+              });
+            }
           }
         } else if (job.jobStatus === "failed" && job.agentEnvLoaded === true) {
           // CRITICAL-5: Catch any failed active job where untrusted code ran but charge was skipped

@@ -5,9 +5,10 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import AdmZip from "adm-zip";
+import { SignJWT } from "jose";
 import {
   filterAgentEnv,
   filterAgentEnvWithReport,
@@ -30,6 +31,7 @@ import { ExecuteCloudWorker } from "../src/api/cloud.js";
 import {
   createExecuteJob,
   executeSync,
+  finalizeStaleStartedWorkerJob,
   MAX_JOB_TRANSACTIONS_BYTES,
 } from "../src/api/execute.js";
 import {
@@ -49,6 +51,7 @@ import {
   applyScopedProcessEnv,
   checkAllInstalledO1jsVersions,
   checkInstalledO1jsVersion,
+  MAX_WORKER_HANDOVERS,
   withCleanEsmGlobalRequire,
 } from "../src/api/worker.js";
 import {
@@ -62,6 +65,7 @@ import {
   computeEnvCapabilityToken,
   computeNatsAuthToken,
   computeSequencerInternalToken,
+  DEAD_WORKER_JOB_ERROR,
   serializeSafeJson,
   stripInternalJobFields,
   timingSafeStringEqual,
@@ -71,6 +75,7 @@ import {
   verifyEnvCapabilityToken,
   verifyNatsAuthToken,
   verifySequencerInternalToken,
+  WORKER_DEAD_JOB_TIMEOUT_MS,
 } from "../src/api/job-auth.js";
 import { getPresignedUrl } from "../src/storage/presigned.js";
 import { unzip } from "../src/storage/zip.js";
@@ -87,11 +92,14 @@ import {
 } from "../src/storage/install.js";
 import {
   computeDirectoryIntegrityDigest,
+  invokeVerifyCompileWithRetry,
+  MAX_VERIFY_COMPILE_BUSY_RETRIES,
   verifyAuthenticatedRunnerOutput,
 } from "../src/api/verify.js";
+import { sweepStaleActiveJobs } from "../tasks.js";
 import { Jobs } from "../src/table/jobs.js";
 import { Steps } from "../src/table/steps.js";
-import { buildSyncChildPermissionArgs } from "../zkcloudworker.js";
+import { api, buildSyncChildPermissionArgs } from "../zkcloudworker.js";
 import {
   buildWorkerPermissionArgs,
   resolveWorkerCacheDir,
@@ -3000,5 +3008,1415 @@ describe("Q1–Q5 & Q9: Offline nft-agent CloudWorker -> sequencer integration",
     const testAgentDir = "/Users/mike/Documents/DeFi/zkCloudWorker/zkcloudworker-test";
     await validatePackageManifestAndLock(testAgentDir);
     await verifyInstalledPackageProvenance(testAgentDir, "npm");
+  });
+});
+
+describe("Part 3: Pre-start container handover, verifyCompile busy retry, start-of-job log, and 15.5m dead-job finalization", () => {
+  const OWNER_ID = "B62qo69VLUPMXEC6AFWRgjdTEGsA3xKvqeU5CgYm3jAbBJL7dTvaQkv";
+  const CHAIN = "mina:devnet";
+  const CHILD_SCRIPT = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "worker-handover-child.js"
+  );
+
+  async function setupMockAgent(params: {
+    workersDir: string;
+    developer: string;
+    repo: string;
+    version: string;
+    o1jsVersion?: string;
+    execLogPath?: string;
+  }) {
+    const versionDir = path.join(
+      params.workersDir,
+      params.developer,
+      params.repo,
+      params.version.replaceAll(".", "_")
+    );
+    await fs.mkdir(path.join(versionDir, "dist"), { recursive: true });
+    await fs.writeFile(
+      path.join(versionDir, "package.json"),
+      JSON.stringify({ name: params.repo, version: params.version, type: "module" })
+    );
+    if (params.o1jsVersion) {
+      await fs.mkdir(path.join(versionDir, "node_modules", "o1js"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(versionDir, "node_modules", "o1js", "package.json"),
+        JSON.stringify({ name: "o1js", version: params.o1jsVersion })
+      );
+    }
+    const logSnippet = params.execLogPath
+      ? `fs.appendFileSync(${JSON.stringify(params.execLogPath)}, cloud.jobId + ":" + ${JSON.stringify(
+          `${params.repo}@${params.version}`
+        )} + "\\n");`
+      : "";
+    await fs.writeFile(
+      path.join(versionDir, "dist", "index.js"),
+      `import fs from "node:fs";
+export async function zkcloudworker(cloud) {
+  return {
+    async execute() {
+      ${logSnippet}
+      return ${JSON.stringify(`ran:${params.repo}@${params.version}`)};
+    },
+    async task() {
+      ${logSnippet}
+      return ${JSON.stringify(`task:${params.repo}@${params.version}`)};
+    },
+  };
+}
+`
+    );
+  }
+
+  function makeSignedWorkerJob(params: {
+    jobId: string;
+    developer?: string;
+    repo: string;
+    command?: "execute" | "task";
+    handoverCount?: number;
+    args?: string;
+  }) {
+    const developer = params.developer ?? "DFST";
+    const command = params.command ?? "execute";
+    const handoverCount = params.handoverCount ?? 0;
+    const jobRow: Record<string, any> = {
+      id: OWNER_ID,
+      jobId: params.jobId,
+      developer,
+      repo: params.repo,
+      task: "warmup",
+      args: params.args ?? "{}",
+      chain: CHAIN,
+      txNumber: 0,
+      timeCreated: Date.now(),
+      jobStatus: "created",
+      chargeToken: computeChargeToken(OWNER_ID, params.jobId),
+      logStreams: [],
+    };
+    if (handoverCount > 0) {
+      jobRow.handoverCount = handoverCount;
+    }
+    const event = {
+      command,
+      id: OWNER_ID,
+      jobId: params.jobId,
+      developer,
+      repo: params.repo,
+      args: params.args ?? "{}",
+      chain: CHAIN,
+      handoverCount,
+      envToken: computeEnvCapabilityToken({
+        id: OWNER_ID,
+        jobId: params.jobId,
+        developer,
+        repo: params.repo,
+      }),
+      lifecycleToken: computeBrokerToken({
+        scope: "worker-lifecycle",
+        id: OWNER_ID,
+        jobId: params.jobId,
+        stepId: "",
+        handoverCount,
+        developer,
+        repo: params.repo,
+        chain: CHAIN,
+      }),
+      brokerToken: computeBrokerToken({
+        scope: "cloud",
+        id: OWNER_ID,
+        jobId: params.jobId,
+        stepId: "",
+        developer,
+        repo: params.repo,
+        chain: CHAIN,
+      }),
+    };
+    return { jobRow, event };
+  }
+
+  async function runWorkerChild(params: {
+    dir: string;
+    workersDir: string;
+    name: string;
+    config: Record<string, any>;
+  }) {
+    const cfgPath = path.join(params.dir, `${params.name}.cfg.json`);
+    const statePath = path.join(params.dir, `${params.name}.state.json`);
+    await fs.writeFile(cfgPath, JSON.stringify(params.config, null, 2), "utf8");
+    const proc = spawnSync(process.execPath, [CHILD_SCRIPT, cfgPath, statePath], {
+      env: {
+        ...process.env,
+        LAMBDA_WORKERS_DIR: params.workersDir,
+        JWT_PRIVATEKEY: "test-jwt-secret-key-offline-0123456789",
+      },
+      encoding: "utf8",
+      timeout: 25_000,
+    });
+    const rawState = await fs.readFile(statePath, "utf8");
+    return {
+      status: proc.status,
+      stdout: proc.stdout ?? "",
+      stderr: proc.stderr ?? "",
+      logs: `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`,
+      state: JSON.parse(rawState) as {
+        tables: Record<string, Array<Record<string, any>>>;
+        asyncLambdaCalls: Array<{ functionName: string; payload: any }>;
+        sequencerActionLog: Array<{
+          task?: string;
+          action?: string;
+          jobId?: string;
+          handoverCount?: number;
+        }>;
+        stepResults: any[];
+      },
+    };
+  }
+
+  function findJobRow(
+    state: { tables: Record<string, Array<Record<string, any>>> },
+    jobId: string
+  ) {
+    return (state.tables["jobs-test"] ?? []).find((j) => j.jobId === jobId);
+  }
+
+  it("hands over before start when another o1js agent is loaded, ends container, and runs in fresh container", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-b",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const jobA = makeSignedWorkerJob({ jobId: "skP3HandoverA1", repo: "agent-a" });
+      const jobB = makeSignedWorkerJob({ jobId: "skP3HandoverB1", repo: "agent-b" });
+
+      const childA = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "other-agent-a",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA.jobRow, jobB.jobRow],
+          },
+          steps: [{ event: jobA.event }, { event: jobB.event }],
+        },
+      });
+
+      // Child A ran jobA cleanly, then handed jobB over before start and terminated hard (exit 1)
+      assert.equal(childA.status, 1, `Expected exit 1, logs:\n${childA.logs}`);
+      assert.match(childA.logs, /\[INTENTIONAL_CONTAINER_RECYCLE\]/);
+      assert.match(
+        childA.logs,
+        /worker container state at job start: loadedAgent=none rssMB=\d+ jobsRun=0 handovers=0/
+      );
+
+      const rowA = findJobRow(childA.state, "skP3HandoverA1");
+      assert.equal(rowA?.jobStatus, "finished");
+      assert.equal(rowA?.result, "ran:agent-a@2.0.1");
+
+      const rowB = findJobRow(childA.state, "skP3HandoverB1");
+      assert.equal(rowB?.jobStatus, "created");
+      assert.equal(rowB?.workerStartedAt, undefined);
+      assert.equal(rowB?.handoverCount, 1);
+
+      const jobBSeqActions = childA.state.sequencerActionLog.filter(
+        (e) => e.jobId === "skP3HandoverB1"
+      );
+      assert.deepEqual(
+        jobBSeqActions.map((e) => `${e.task}:${e.action}:${e.handoverCount}`),
+        ["workerLifecycle:handover:0"]
+      );
+
+      const reDispatched = childA.state.asyncLambdaCalls.find(
+        (c) =>
+          c.functionName.endsWith("-worker-devnet") &&
+          c.payload?.jobId === "skP3HandoverB1"
+      );
+      assert.ok(reDispatched, "Expected sequencer to re-invoke worker-devnet");
+      assert.equal(reDispatched.payload.handoverCount, 1);
+      assert.ok(reDispatched.payload.lifecycleToken);
+      assert.ok(reDispatched.payload.envToken);
+      assert.ok(reDispatched.payload.brokerToken);
+
+      // Deliver re-dispatched handoverCount=1 event to fresh Child B
+      const childB = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "other-agent-b",
+        config: {
+          initialTables: childA.state.tables,
+          steps: [{ event: reDispatched.payload }],
+        },
+      });
+
+      assert.equal(childB.status, 0, `Expected exit 0, logs:\n${childB.logs}`);
+      assert.match(
+        childB.logs,
+        /worker container state at job start: loadedAgent=none rssMB=\d+ jobsRun=0 handovers=1/
+      );
+      const rowBFinal = findJobRow(childB.state, "skP3HandoverB1");
+      assert.equal(rowBFinal?.jobStatus, "finished");
+      assert.equal(rowBFinal?.result, "ran:agent-b@2.0.1");
+    });
+  });
+
+  it("hands over before start when a new version of the same o1js agent is deployed", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.0",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const job1 = makeSignedWorkerJob({ jobId: "skP3VerOld", repo: "agent-a" });
+      const job2 = makeSignedWorkerJob({ jobId: "skP3VerNew", repo: "agent-a" });
+
+      const childA = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "new-version-a",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.0", timeDeployed: 1000 },
+            ],
+            "jobs-test": [job1.jobRow, job2.jobRow],
+          },
+          steps: [
+            { event: job1.event },
+            {
+              putWorkers: [
+                { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 2000 },
+              ],
+              event: job2.event,
+            },
+          ],
+        },
+      });
+
+      assert.equal(childA.status, 1, `Expected exit 1, logs:\n${childA.logs}`);
+      assert.match(childA.logs, /\[INTENTIONAL_CONTAINER_RECYCLE\]/);
+      assert.equal(findJobRow(childA.state, "skP3VerOld")?.result, "ran:agent-a@2.0.0");
+      assert.equal(findJobRow(childA.state, "skP3VerNew")?.jobStatus, "created");
+      assert.equal(findJobRow(childA.state, "skP3VerNew")?.handoverCount, 1);
+
+      const job2Actions = childA.state.sequencerActionLog.filter(
+        (e) => e.jobId === "skP3VerNew"
+      );
+      assert.deepEqual(
+        job2Actions.map((e) => e.action),
+        ["handover"]
+      );
+
+      const reDispatched = childA.state.asyncLambdaCalls.find(
+        (c) => c.payload?.jobId === "skP3VerNew"
+      );
+      assert.ok(reDispatched);
+
+      const childB = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "new-version-b",
+        config: {
+          initialTables: childA.state.tables,
+          steps: [{ event: reDispatched.payload }],
+        },
+      });
+      assert.equal(childB.status, 0);
+      assert.equal(findJobRow(childB.state, "skP3VerNew")?.jobStatus, "finished");
+      assert.equal(findJobRow(childB.state, "skP3VerNew")?.result, "ran:agent-a@2.0.1");
+    });
+  });
+
+  it("runs directly without handover in empty container, for same agent, and for non-o1js agent while logging jobsRun", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "plain-agent",
+        version: "1.0.0",
+      });
+
+      const job1 = makeSignedWorkerJob({ jobId: "skP3Same1", repo: "agent-a" });
+      const job2 = makeSignedWorkerJob({ jobId: "skP3Same2", repo: "agent-a" });
+      const job3 = makeSignedWorkerJob({ jobId: "skP3Plain3", repo: "plain-agent" });
+
+      const res = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "same-and-plain",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 2000 },
+              { id: OWNER_ID, developer: "DFST", repo: "plain-agent", version: "1.0.0", timeDeployed: 3000 },
+            ],
+            "jobs-test": [job1.jobRow, job2.jobRow, job3.jobRow],
+          },
+          steps: [
+            { event: job1.event },
+            { event: job2.event },
+            { event: job3.event },
+          ],
+        },
+      });
+
+      assert.equal(res.status, 0, `Expected exit 0, logs:\n${res.logs}`);
+      assert.equal(
+        res.state.sequencerActionLog.some((e) => e.action === "handover"),
+        false,
+        "No handover must be requested for empty container, same agent, or non-o1js agent"
+      );
+      assert.equal(findJobRow(res.state, "skP3Same1")?.result, "ran:agent-a@2.0.1");
+      assert.equal(findJobRow(res.state, "skP3Same2")?.result, "ran:agent-a@2.0.1");
+      assert.equal(findJobRow(res.state, "skP3Plain3")?.result, "ran:plain-agent@1.0.0");
+
+      assert.match(
+        res.logs,
+        /worker container state at job start: loadedAgent=none rssMB=\d+ jobsRun=0 handovers=0/
+      );
+      assert.match(
+        res.logs,
+        /worker container state at job start: loadedAgent=DFST\/agent-a@2\.0\.1:2000 rssMB=\d+ jobsRun=1 handovers=0/
+      );
+      assert.match(
+        res.logs,
+        /worker container state at job start: loadedAgent=DFST\/agent-a@2\.0\.1:2000 rssMB=\d+ jobsRun=2 handovers=0/
+      );
+    });
+  });
+
+  it("falls back and runs in-place when sequencer refuses, does not answer, or fails async re-invoke rollback", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-b",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      // (a) sequencer refuses handover ({ ok: false })
+      const jobA1 = makeSignedWorkerJob({ jobId: "skP3RefuseA", repo: "agent-a" });
+      const jobB1 = makeSignedWorkerJob({ jobId: "skP3RefuseB", repo: "agent-b" });
+      const refuseRes = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "seq-refuse",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA1.jobRow, jobB1.jobRow],
+          },
+          steps: [
+            { event: jobA1.event },
+            {
+              overrideNextSequencerResponse: { ok: false, error: "simulated refusal" },
+              event: jobB1.event,
+            },
+          ],
+        },
+      });
+      // Runs jobB in-place to finished, then recycles via post-job second protection (exit 1)
+      assert.equal(refuseRes.status, 1, `Logs:\n${refuseRes.logs}`);
+      assert.equal(findJobRow(refuseRes.state, "skP3RefuseB")?.jobStatus, "finished");
+      assert.equal(findJobRow(refuseRes.state, "skP3RefuseB")?.result, "ran:agent-b@2.0.1");
+
+      // (b) sequencer does not answer (callLambdaSync throws/returns undefined)
+      const jobA2 = makeSignedWorkerJob({ jobId: "skP3NoAnsA", repo: "agent-a" });
+      const jobB2 = makeSignedWorkerJob({ jobId: "skP3NoAnsB", repo: "agent-b" });
+      const noAnsRes = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "seq-no-answer",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA2.jobRow, jobB2.jobRow],
+          },
+          steps: [
+            { event: jobA2.event },
+            { failNextSequencerCalls: 1, event: jobB2.event },
+          ],
+        },
+      });
+      assert.equal(noAnsRes.status, 1, `Logs:\n${noAnsRes.logs}`);
+      assert.equal(findJobRow(noAnsRes.state, "skP3NoAnsB")?.jobStatus, "finished");
+      assert.equal(findJobRow(noAnsRes.state, "skP3NoAnsB")?.result, "ran:agent-b@2.0.1");
+
+      // (c) sequencer async worker re-invoke fails -> rolls back handoverCount -> worker runs in-place
+      const jobA3 = makeSignedWorkerJob({ jobId: "skP3RollbackA", repo: "agent-a" });
+      const jobB3 = makeSignedWorkerJob({ jobId: "skP3RollbackB", repo: "agent-b" });
+      const rollbackRes = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "seq-rollback",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA3.jobRow, jobB3.jobRow],
+          },
+          steps: [
+            { event: jobA3.event },
+            { failNextAsyncLambdaCalls: 1, event: jobB3.event },
+          ],
+        },
+      });
+      assert.equal(rollbackRes.status, 1, `Logs:\n${rollbackRes.logs}`);
+      assert.equal(findJobRow(rollbackRes.state, "skP3RollbackB")?.jobStatus, "finished");
+      assert.equal(findJobRow(rollbackRes.state, "skP3RollbackB")?.result, "ran:agent-b@2.0.1");
+      assert.equal(findJobRow(rollbackRes.state, "skP3RollbackB")?.handoverCount, 0);
+    });
+  });
+
+  it("runs in-place on the fourth attempt (handoverCount === 3) without requesting another handover", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-b",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const jobA = makeSignedWorkerJob({ jobId: "skP3MaxA", repo: "agent-a" });
+      const jobB = makeSignedWorkerJob({
+        jobId: "skP3MaxB",
+        repo: "agent-b",
+        handoverCount: MAX_WORKER_HANDOVERS,
+      });
+
+      const res = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "fourth-attempt",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA.jobRow, jobB.jobRow],
+          },
+          steps: [{ event: jobA.event }, { event: jobB.event }],
+        },
+      });
+
+      assert.equal(res.status, 1, `Logs:\n${res.logs}`);
+      const jobBActions = res.state.sequencerActionLog.filter(
+        (e) => e.jobId === "skP3MaxB"
+      );
+      assert.equal(
+        jobBActions.some((e) => e.action === "handover"),
+        false,
+        "Must NOT call handover when handoverCount === 3"
+      );
+      assert.ok(
+        jobBActions.some((e) => e.action === "start" && e.handoverCount === 3)
+      );
+      assert.match(
+        res.logs,
+        /worker container state at job start: loadedAgent=DFST\/agent-a@2\.0\.1:1000 rssMB=\d+ jobsRun=1 handovers=3/
+      );
+      assert.equal(findJobRow(res.state, "skP3MaxB")?.jobStatus, "finished");
+      assert.equal(findJobRow(res.state, "skP3MaxB")?.result, "ran:agent-b@2.0.1");
+    });
+  });
+
+  it("runs only once when the same event arrives twice or when sequencer handover answer is lost", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      const execLogPath = path.join(dir, "exec-count.log");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+        execLogPath,
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-b",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+        execLogPath,
+      });
+
+      // (a) Direct duplicate delivery of the same handoverCount=0 event
+      const dupJob = makeSignedWorkerJob({ jobId: "skP3Dup01", repo: "agent-a" });
+      const dupRes = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "dup-direct",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+            ],
+            "jobs-test": [dupJob.jobRow],
+          },
+          steps: [{ event: dupJob.event }, { event: dupJob.event }],
+        },
+      });
+      assert.equal(dupRes.status, 0);
+      assert.equal(findJobRow(dupRes.state, "skP3Dup01")?.jobStatus, "finished");
+      const dupLines = (await fs.readFile(execLogPath, "utf8"))
+        .trim()
+        .split("\n")
+        .filter((l) => l.startsWith("skP3Dup01:"));
+      assert.equal(dupLines.length, 1, "Duplicate event must execute only once");
+
+      // (b) Lost sequencer response after handover succeeded:
+      // Container A falls back to start(handoverCount=0) -> skipped due to #HC=1;
+      // Container B runs handoverCount=1 -> executes once.
+      const warmJob = makeSignedWorkerJob({ jobId: "skP3RaceWarm", repo: "agent-a" });
+      const raceJob = makeSignedWorkerJob({ jobId: "skP3RaceB", repo: "agent-b" });
+      const raceChildA = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "race-lost-answer-a",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [warmJob.jobRow, raceJob.jobRow],
+          },
+          steps: [
+            { event: warmJob.event },
+            { dropNextSequencerResponses: 1, event: raceJob.event },
+          ],
+        },
+      });
+      // Child A got skipped on start(0) and did NOT run agent-b
+      assert.equal(raceChildA.status, 0, `Logs:\n${raceChildA.logs}`);
+      assert.equal(raceChildA.state.stepResults[1], false);
+      assert.equal(findJobRow(raceChildA.state, "skP3RaceB")?.jobStatus, "created");
+      assert.equal(findJobRow(raceChildA.state, "skP3RaceB")?.handoverCount, 1);
+
+      const reDispatchedRace = raceChildA.state.asyncLambdaCalls.find(
+        (c) => c.payload?.jobId === "skP3RaceB"
+      );
+      assert.ok(reDispatchedRace);
+      assert.equal(reDispatchedRace.payload.handoverCount, 1);
+
+      const raceChildB = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "race-lost-answer-b",
+        config: {
+          initialTables: raceChildA.state.tables,
+          steps: [{ event: reDispatchedRace.payload }],
+        },
+      });
+      assert.equal(raceChildB.status, 0, `Logs:\n${raceChildB.logs}`);
+      assert.equal(findJobRow(raceChildB.state, "skP3RaceB")?.jobStatus, "finished");
+      assert.equal(findJobRow(raceChildB.state, "skP3RaceB")?.result, "ran:agent-b@2.0.1");
+
+      const raceLines = (await fs.readFile(execLogPath, "utf8"))
+        .trim()
+        .split("\n")
+        .filter((l) => l.startsWith("skP3RaceB:"));
+      assert.equal(
+        raceLines.length,
+        1,
+        "Lost handover response must still execute the job exactly once"
+      );
+    });
+  });
+
+  it("refuses workerLifecycle calls with a changed handover counter or wrong token and strips internal fields", async () => {
+    await mockAwsHarness.withActive(sequencerRun, async () => {
+      const jobId = "skP3TokenBind01";
+      mockAwsHarness.putTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId,
+        developer: "DFST",
+        repo: "agent-b",
+        task: "warmup",
+        chain: CHAIN,
+        txNumber: 0,
+        timeCreated: Date.now(),
+        jobStatus: "created",
+        chargeToken: computeChargeToken(OWNER_ID, jobId),
+        logStreams: [],
+      });
+
+      const token0 = computeBrokerToken({
+        scope: "worker-lifecycle",
+        id: OWNER_ID,
+        jobId,
+        stepId: "",
+        handoverCount: 0,
+        developer: "DFST",
+        repo: "agent-b",
+        chain: CHAIN,
+      })!;
+      const token1 = computeBrokerToken({
+        scope: "worker-lifecycle",
+        id: OWNER_ID,
+        jobId,
+        stepId: "",
+        handoverCount: 1,
+        developer: "DFST",
+        repo: "agent-b",
+        chain: CHAIN,
+      })!;
+      const token3 = computeBrokerToken({
+        scope: "worker-lifecycle",
+        id: OWNER_ID,
+        jobId,
+        stepId: "",
+        handoverCount: 3,
+        developer: "DFST",
+        repo: "agent-b",
+        chain: CHAIN,
+      })!;
+
+      const mockCtx = { awsRequestId: "seq-test" } as any;
+
+      // Changed counter: token for 0 sent with handoverCount 1
+      const changedUp: any = await sequencerRun(
+        {
+          task: "workerLifecycle",
+          action: "handover",
+          command: "execute",
+          id: OWNER_ID,
+          jobId,
+          developer: "DFST",
+          repo: "agent-b",
+          chain: CHAIN,
+          handoverCount: 1,
+          lifecycleToken: token0,
+        },
+        mockCtx
+      );
+      assert.equal(changedUp.ok, false);
+      assert.match(changedUp.error, /unauthorized/i);
+
+      // Changed counter: token for 1 sent with handoverCount 0
+      const changedDown: any = await sequencerRun(
+        {
+          task: "workerLifecycle",
+          action: "start",
+          id: OWNER_ID,
+          jobId,
+          developer: "DFST",
+          repo: "agent-b",
+          chain: CHAIN,
+          handoverCount: 0,
+          lifecycleToken: token1,
+        },
+        mockCtx
+      );
+      assert.equal(changedDown.ok, false);
+      assert.match(changedDown.error, /unauthorized/i);
+
+      // Invalid counters (-1, 1.5, 4, "1")
+      for (const badCounter of [-1, 1.5, MAX_WORKER_HANDOVERS + 1, "1"]) {
+        const res: any = await sequencerRun(
+          {
+            task: "workerLifecycle",
+            action: "handover",
+            command: "execute",
+            id: OWNER_ID,
+            jobId,
+            developer: "DFST",
+            repo: "agent-b",
+            chain: CHAIN,
+            handoverCount: badCounter,
+            lifecycleToken: token0,
+          },
+          mockCtx
+        );
+        assert.equal(res.ok, false, `Expected refusal for counter ${String(badCounter)}`);
+      }
+
+      // Wrong / tampered token
+      const tampered: any = await sequencerRun(
+        {
+          task: "workerLifecycle",
+          action: "handover",
+          command: "execute",
+          id: OWNER_ID,
+          jobId,
+          developer: "DFST",
+          repo: "agent-b",
+          chain: CHAIN,
+          handoverCount: 0,
+          lifecycleToken: token0.slice(0, -4) + "dead",
+        },
+        mockCtx
+      );
+      assert.equal(tampered.ok, false);
+      assert.match(tampered.error, /unauthorized/i);
+
+      // Handover at limit (handoverCount === 3) refused even with valid token3
+      const atLimit: any = await sequencerRun(
+        {
+          task: "workerLifecycle",
+          action: "handover",
+          command: "execute",
+          id: OWNER_ID,
+          jobId,
+          developer: "DFST",
+          repo: "agent-b",
+          chain: CHAIN,
+          handoverCount: 3,
+          lifecycleToken: token3,
+        },
+        mockCtx
+      );
+      assert.equal(atLimit.ok, false);
+      assert.match(atLimit.error, /maximum worker handovers/i);
+
+      // verifyBrokerToken rejects mismatched handoverCount directly
+      assert.equal(
+        verifyBrokerToken({
+          scope: "worker-lifecycle",
+          token: token0,
+          id: OWNER_ID,
+          jobId,
+          stepId: "",
+          handoverCount: 1,
+          developer: "DFST",
+          repo: "agent-b",
+          chain: CHAIN,
+        }),
+        false
+      );
+
+      // stripInternalJobFields removes handoverCount and staleFinalizedAt
+      const stripped = stripInternalJobFields({
+        id: OWNER_ID,
+        jobId,
+        developer: "DFST",
+        repo: "agent-b",
+        task: "warmup",
+        chain: CHAIN,
+        txNumber: 0,
+        timeCreated: Date.now(),
+        jobStatus: "created",
+        handoverCount: 2,
+        staleFinalizedAt: 123456,
+      } as any);
+      assert.equal("handoverCount" in stripped, false);
+      assert.equal("staleFinalizedAt" in stripped, false);
+    });
+  });
+
+  it("answers busy and exits when verifyCompile hits a container with a loaded o1js agent, and deploy retries up to 3 times", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const jobA = makeSignedWorkerJob({ jobId: "skP3VerifyWarm", repo: "agent-a" });
+      const res = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "verify-busy",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+            ],
+            "jobs-test": [jobA.jobRow],
+          },
+          steps: [
+            { event: jobA.event },
+            {
+              event: {
+                command: "verifyCompile",
+                id: OWNER_ID,
+                jobId: "skP3VerifyCompile01",
+                developer: "DFST",
+                repo: "agent-b",
+                version: "2.0.1",
+                chain: CHAIN,
+                expectedPkgDigest: "0".repeat(64),
+              },
+            },
+            {
+              event: {
+                command: "verifyCompile",
+                id: OWNER_ID,
+                jobId: "skP3VerifyCompile02",
+                developer: "DFST",
+                repo: "agent-b",
+                version: "2.0.1",
+                chain: CHAIN,
+                expectedPkgDigest: "0".repeat(64),
+              },
+            },
+          ],
+        },
+      });
+
+      // First verifyCompile answered { ok: false, busy: true }; second verifyCompile ended the container (exit 1)
+      assert.equal(res.status, 1, `Expected exit 1 on second verifyCompile, logs:\n${res.logs}`);
+      assert.match(res.logs, /\[INTENTIONAL_CONTAINER_RECYCLE\]/);
+      assert.equal(res.state.stepResults.length, 2);
+      assert.equal(res.state.stepResults[1]?.ok, false);
+      assert.equal(res.state.stepResults[1]?.busy, true);
+      assert.equal(res.state.stepResults[1]?.loadedAgent, "DFST/agent-a@2.0.1:1000");
+    });
+
+    // R2: Two warm containers (busy -> exit undefined -> busy -> exit undefined -> ok) succeed in 5 calls
+    let twoWarmCalls = 0;
+    const twoWarmOk = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        twoWarmCalls++;
+        if (twoWarmCalls === 1 || twoWarmCalls === 3) {
+          return { ok: false, busy: true, loadedAgent: "DFST/nft-agent@2.0.1:1", error: "busy" } as any;
+        }
+        if (twoWarmCalls === 2 || twoWarmCalls === 4) {
+          return undefined;
+        }
+        return {
+          ok: true,
+          compiledAnswer: { name: "Demo", verificationKey: { hash: "1", data: "abc" } },
+        } as any;
+      },
+    });
+    assert.equal(twoWarmCalls, 5);
+    assert.equal(twoWarmOk?.ok, true);
+
+    // R2: Three warm containers (3 busy answers + 3 post-busy exits + fresh ok) succeed in 7 calls
+    let threeWarmCalls = 0;
+    const threeWarmOk = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        threeWarmCalls++;
+        if (threeWarmCalls === 1 || threeWarmCalls === 3 || threeWarmCalls === 5) {
+          return { ok: false, busy: true, loadedAgent: "DFST/token-agent@2.0.1:1", error: "busy" } as any;
+        }
+        if (threeWarmCalls === 2 || threeWarmCalls === 4 || threeWarmCalls === 6) {
+          return undefined;
+        }
+        return {
+          ok: true,
+          compiledAnswer: { name: "Demo", verificationKey: { hash: "2", data: "def" } },
+        } as any;
+      },
+    });
+    assert.equal(threeWarmCalls, 7);
+    assert.equal(threeWarmOk?.ok, true);
+
+    // R2: At most ONE undefined call may follow each busy answer (busy -> undefined -> undefined stops at 3)
+    let doubleUndefCalls = 0;
+    const doubleUndef = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        doubleUndefCalls++;
+        if (doubleUndefCalls === 1) {
+          return { ok: false, busy: true, loadedAgent: "DFST/nft-agent@2.0.1:1", error: "busy" } as any;
+        }
+        return undefined;
+      },
+    });
+    assert.equal(doubleUndefCalls, 3);
+    assert.equal(doubleUndef, undefined);
+
+    // R2: Initial undefined without a preceding busy answer does NOT retry
+    let firstUndefCalls = 0;
+    const firstUndef = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        firstUndefCalls++;
+        return undefined;
+      },
+    });
+    assert.equal(firstUndefCalls, 1);
+    assert.equal(firstUndef, undefined);
+
+    // Exhausting busy retries stops after 1 initial + MAX_VERIFY_COMPILE_BUSY_RETRIES (3) = 4 busy calls
+    let busyCalls = 0;
+    const retryExhausted = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        busyCalls++;
+        return { ok: false, busy: true, loadedAgent: "DFST/nft-agent@2.0.1:1", error: "busy" } as any;
+      },
+    });
+    assert.equal(busyCalls, MAX_VERIFY_COMPILE_BUSY_RETRIES + 1);
+    assert.equal(retryExhausted?.ok, false);
+
+    // Non-busy compile error does NOT retry
+    let errCalls = 0;
+    const nonBusy = await invokeVerifyCompileWithRetry({
+      cloudChain: "devnet",
+      payload: { command: "verifyCompile" },
+      retryDelayMs: 0,
+      invokeFn: async () => {
+        errCalls++;
+        return { ok: false, error: "compile syntax error" } as any;
+      },
+    });
+    assert.equal(errCalls, 1);
+    assert.equal(nonBusy?.ok, false);
+  });
+
+  it("R1: runs a same-agent job arriving after a busy verifyCompile instead of killing the container", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const job1 = makeSignedWorkerJob({ jobId: "skR1SameJob1", repo: "agent-a" });
+      const job2 = makeSignedWorkerJob({ jobId: "skR1SameJob2", repo: "agent-a" });
+
+      const res = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "r1-busy-then-same",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+            ],
+            "jobs-test": [job1.jobRow, job2.jobRow],
+          },
+          steps: [
+            { event: job1.event },
+            {
+              event: {
+                command: "verifyCompile",
+                id: OWNER_ID,
+                jobId: "skR1VerifyBusy1",
+                developer: "DFST",
+                repo: "agent-b",
+                version: "2.0.1",
+                chain: CHAIN,
+                expectedPkgDigest: "0".repeat(64),
+              },
+            },
+            { event: job2.event },
+          ],
+        },
+      });
+
+      assert.equal(res.status, 0, `Expected exit 0, logs:\n${res.logs}`);
+      assert.equal(res.state.stepResults[1]?.ok, false);
+      assert.equal(res.state.stepResults[1]?.busy, true);
+      assert.equal(findJobRow(res.state, "skR1SameJob1")?.jobStatus, "finished");
+      assert.equal(findJobRow(res.state, "skR1SameJob2")?.jobStatus, "finished");
+      assert.equal(findJobRow(res.state, "skR1SameJob2")?.result, "ran:agent-a@2.0.1");
+      assert.equal(
+        res.state.sequencerActionLog.some((e) => e.action === "handover"),
+        false
+      );
+    });
+  });
+
+  it("R1: hands over another agent's job arriving after a busy verifyCompile instead of losing it", async () => {
+    await withTempDir(async (dir) => {
+      const workersDir = path.join(dir, "workers");
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-a",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+      await setupMockAgent({
+        workersDir,
+        developer: "DFST",
+        repo: "agent-b",
+        version: "2.0.1",
+        o1jsVersion: "3.1.0",
+      });
+
+      const jobA = makeSignedWorkerJob({ jobId: "skR1OtherJobA", repo: "agent-a" });
+      const jobB = makeSignedWorkerJob({ jobId: "skR1OtherJobB", repo: "agent-b" });
+
+      const childA = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "r1-busy-then-other-a",
+        config: {
+          initialTables: {
+            "workers-test": [
+              { id: OWNER_ID, developer: "DFST", repo: "agent-a", version: "2.0.1", timeDeployed: 1000 },
+              { id: OWNER_ID, developer: "DFST", repo: "agent-b", version: "2.0.1", timeDeployed: 2000 },
+            ],
+            "jobs-test": [jobA.jobRow, jobB.jobRow],
+          },
+          steps: [
+            { event: jobA.event },
+            {
+              event: {
+                command: "verifyCompile",
+                id: OWNER_ID,
+                jobId: "skR1VerifyBusy2",
+                developer: "DFST",
+                repo: "agent-b",
+                version: "2.0.1",
+                chain: CHAIN,
+                expectedPkgDigest: "0".repeat(64),
+              },
+            },
+            { event: jobB.event },
+          ],
+        },
+      });
+
+      assert.equal(childA.status, 1, `Expected exit 1 after handover, logs:\n${childA.logs}`);
+      assert.equal(childA.state.stepResults[1]?.busy, true);
+      assert.equal(findJobRow(childA.state, "skR1OtherJobB")?.jobStatus, "created");
+      assert.equal(findJobRow(childA.state, "skR1OtherJobB")?.handoverCount, 1);
+
+      const jobBActions = childA.state.sequencerActionLog.filter(
+        (e) => e.jobId === "skR1OtherJobB"
+      );
+      assert.deepEqual(
+        jobBActions.map((e) => `${e.task}:${e.action}:${e.handoverCount}`),
+        ["workerLifecycle:handover:0"]
+      );
+
+      const reDispatched = childA.state.asyncLambdaCalls.find(
+        (c) =>
+          c.functionName.endsWith("-worker-devnet") &&
+          c.payload?.jobId === "skR1OtherJobB"
+      );
+      assert.ok(reDispatched, "Expected jobB to be handed over, not lost");
+      assert.equal(reDispatched.payload.handoverCount, 1);
+
+      const childB = await runWorkerChild({
+        dir,
+        workersDir,
+        name: "r1-busy-then-other-b",
+        config: {
+          initialTables: childA.state.tables,
+          steps: [{ event: reDispatched.payload }],
+        },
+      });
+      assert.equal(childB.status, 0, `Expected exit 0, logs:\n${childB.logs}`);
+      assert.equal(findJobRow(childB.state, "skR1OtherJobB")?.jobStatus, "finished");
+      assert.equal(findJobRow(childB.state, "skR1OtherJobB")?.result, "ran:agent-b@2.0.1");
+    });
+  });
+
+  it("R3: api jobResult catches finalizeStaleStartedWorkerJob write errors and still returns the job status", async () => {
+    await mockAwsHarness.withActive(sequencerRun, async () => {
+      const startedAt = Date.now() - WORKER_DEAD_JOB_TIMEOUT_MS - 10_000;
+      const staleJobId = "skR3JobResultErr01";
+      mockAwsHarness.putTableItem(process.env.BALANCE_TABLE!, {
+        id: OWNER_ID,
+        balance: 100,
+      });
+      mockAwsHarness.putTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: staleJobId,
+        developer: "DFST",
+        repo: "token-agent",
+        task: "warmup",
+        chain: CHAIN,
+        txNumber: 0,
+        timeCreated: startedAt - 1000,
+        timeStarted: startedAt,
+        workerStartedAt: startedAt,
+        agentEnvLoaded: true,
+        jobStatus: "started",
+        logStreams: [],
+      });
+
+      const jwtToken = await new SignJWT({ id: OWNER_ID })
+        .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+        .setIssuedAt()
+        .setExpirationTime("1h")
+        .sign(new TextEncoder().encode(process.env.JWT_PRIVATEKEY!));
+
+      // Force finalizeStaleStartedWorkerJob's DynamoDB UpdateItemCommand to fail
+      mockAwsHarness.failNextDynamoUpdates = 1;
+
+      const response = await api(
+        {
+          requestContext: { identity: { sourceIp: "127.0.0.1" } },
+          body: JSON.stringify({
+            auth: process.env.ZKCLOUDWORKER_AUTH,
+            command: "jobResult",
+            jwtToken,
+            chain: CHAIN,
+            data: { jobId: staleJobId, includeLogs: false },
+          }),
+        },
+        {} as any
+      );
+
+      assert.equal(response.statusCode, 200);
+      assert.notEqual(response.body, "error");
+      const parsed = JSON.parse(response.body);
+      assert.equal(parsed.jobId, staleJobId);
+      assert.equal(parsed.jobStatus, "started");
+      assert.equal(mockAwsHarness.failNextDynamoUpdates, 0);
+    });
+  });
+
+  it("finalizes dead ordinary worker jobs at 15.5 minutes with retry guidance and preserves 32-minute recursive jobs", async () => {
+    assert.equal(WORKER_DEAD_JOB_TIMEOUT_MS, 930_000);
+    assert.match(DEAD_WORKER_JOB_ERROR, /send the job again/i);
+
+    await mockAwsHarness.withActive(sequencerRun, async () => {
+      const startedAt = 1_800_000_000_000;
+      const deadJobId = "skP3DeadJob01";
+      const recJobId = "skP3RecJob01";
+
+      mockAwsHarness.putTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: deadJobId,
+        developer: "DFST",
+        repo: "token-agent",
+        task: "warmup",
+        chain: CHAIN,
+        txNumber: 0,
+        timeCreated: startedAt - 1000,
+        timeStarted: startedAt,
+        workerStartedAt: startedAt,
+        agentEnvLoaded: true,
+        jobStatus: "started",
+        logStreams: [],
+      });
+      mockAwsHarness.putTableItem(process.env.KV_TABLE!, {
+        repoId: "system",
+        keyId: `activeJob:${deadJobId}`,
+        valueJSON: JSON.stringify({
+          id: OWNER_ID,
+          jobId: deadJobId,
+          developer: "DFST",
+          repo: "token-agent",
+          timeStarted: startedAt,
+          timeoutMs: WORKER_DEAD_JOB_TIMEOUT_MS,
+          penaltyMs: 900_000,
+          isRecursive: false,
+        }),
+      });
+
+      // Recursive proof job keeps 32-minute timeout
+      mockAwsHarness.putTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: recJobId,
+        developer: "DFST",
+        repo: "nft-agent",
+        task: "recursiveProof",
+        chain: CHAIN,
+        txNumber: 2,
+        timeCreated: startedAt - 1000,
+        timeStarted: startedAt,
+        sequencerStartedAt: startedAt,
+        jobStatus: "started",
+        logStreams: [],
+      });
+      mockAwsHarness.putTableItem(process.env.KV_TABLE!, {
+        repoId: "system",
+        keyId: `activeJob:${recJobId}`,
+        valueJSON: JSON.stringify({
+          id: OWNER_ID,
+          jobId: recJobId,
+          developer: "DFST",
+          repo: "nft-agent",
+          timeStarted: startedAt,
+          timeoutMs: 32 * 60 * 1000,
+          penaltyMs: 900_000,
+          isRecursive: true,
+        }),
+      });
+
+      // At 15.0 minutes (900,000 ms), ordinary job is NOT finalized yet
+      const earlyPoll = await finalizeStaleStartedWorkerJob({
+        id: OWNER_ID,
+        jobId: deadJobId,
+        now: startedAt + 900_000,
+      });
+      assert.equal(earlyPoll, false);
+      assert.equal(
+        mockAwsHarness.getTableItem(process.env.JOBS_TABLE!, {
+          id: OWNER_ID,
+          jobId: deadJobId,
+        })?.jobStatus,
+        "started"
+      );
+
+      // At 15.5 minutes + 1 ms (930,001 ms), polling finalizes ordinary job immediately
+      const finalized = await finalizeStaleStartedWorkerJob({
+        id: OWNER_ID,
+        jobId: deadJobId,
+        now: startedAt + WORKER_DEAD_JOB_TIMEOUT_MS + 1,
+      });
+      assert.equal(finalized, true);
+      const deadRow = mockAwsHarness.getTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: deadJobId,
+      });
+      assert.equal(deadRow?.jobStatus, "failed");
+      assert.equal(deadRow?.result, DEAD_WORKER_JOB_ERROR);
+      assert.equal(deadRow?.billedDuration, 900_000);
+      assert.equal(
+        mockAwsHarness.getTableItem(process.env.KV_TABLE!, {
+          repoId: "system",
+          keyId: `activeJob:${deadJobId}`,
+        }),
+        undefined
+      );
+
+      // Second finalize call is a no-op (single charge only)
+      const chargeCountAfterFirst = mockAwsHarness.asyncLambdaCalls.filter((c) =>
+        c.functionName.endsWith("-charge")
+      ).length;
+      assert.equal(chargeCountAfterFirst, 1);
+      const secondFinalize = await finalizeStaleStartedWorkerJob({
+        id: OWNER_ID,
+        jobId: deadJobId,
+        now: startedAt + WORKER_DEAD_JOB_TIMEOUT_MS + 5_000,
+      });
+      assert.equal(secondFinalize, false);
+      assert.equal(
+        mockAwsHarness.asyncLambdaCalls.filter((c) =>
+          c.functionName.endsWith("-charge")
+        ).length,
+        1
+      );
+
+      // finalizeStaleStartedWorkerJob never touches recursive proof job even at 20 minutes
+      const recPoll = await finalizeStaleStartedWorkerJob({
+        id: OWNER_ID,
+        jobId: recJobId,
+        now: startedAt + 20 * 60 * 1000,
+      });
+      assert.equal(recPoll, false);
+
+      // sweepStaleActiveJobs sweeps another ordinary dead job at 15.5 minutes + 1 ms
+      // while leaving the 32-minute recursive proof job untouched at 20 minutes
+      const sweptJobId = "skP3SweepDead02";
+      mockAwsHarness.putTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: sweptJobId,
+        developer: "DFST",
+        repo: "token-agent",
+        task: "warmup",
+        chain: CHAIN,
+        txNumber: 0,
+        timeCreated: startedAt - 1000,
+        timeStarted: startedAt,
+        workerStartedAt: startedAt,
+        agentEnvLoaded: true,
+        jobStatus: "started",
+        logStreams: [],
+      });
+      mockAwsHarness.putTableItem(process.env.KV_TABLE!, {
+        repoId: "system",
+        keyId: `activeJob:${sweptJobId}`,
+        valueJSON: JSON.stringify({
+          id: OWNER_ID,
+          jobId: sweptJobId,
+          developer: "DFST",
+          repo: "token-agent",
+          timeStarted: startedAt,
+          timeoutMs: WORKER_DEAD_JOB_TIMEOUT_MS,
+          penaltyMs: 900_000,
+          isRecursive: false,
+        }),
+      });
+
+      await sweepStaleActiveJobs(startedAt + 20 * 60 * 1000);
+      const sweptRow = mockAwsHarness.getTableItem(process.env.JOBS_TABLE!, {
+        id: OWNER_ID,
+        jobId: sweptJobId,
+      });
+      assert.equal(sweptRow?.jobStatus, "failed");
+      assert.equal(sweptRow?.result, DEAD_WORKER_JOB_ERROR);
+      assert.equal(
+        mockAwsHarness.getTableItem(process.env.JOBS_TABLE!, {
+          id: OWNER_ID,
+          jobId: recJobId,
+        })?.jobStatus,
+        "started",
+        "Recursive proof job must NOT be swept at 20 minutes (32-minute limit)"
+      );
+    });
   });
 });

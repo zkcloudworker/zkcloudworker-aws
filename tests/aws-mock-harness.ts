@@ -16,7 +16,9 @@ process.env.TASKS_TABLE ||= "tasks-test";
 process.env.STEPS_TABLE ||= "steps-test";
 process.env.PROOFS_TABLE ||= "proofs-test";
 process.env.WORKERS_TABLE ||= "workers-test";
+process.env.BALANCE_TABLE ||= "balance-test";
 process.env.RATE_LIMIT_TABLE ||= "rate-limit-test";
+process.env.ZKCLOUDWORKER_AUTH ||= "test-zkcw-auth-offline";
 process.env.STAGE ||= "dev";
 
 import type { Context } from "aws-lambda";
@@ -56,6 +58,7 @@ const TABLE_PK_COLUMNS: Record<string, string[]> = {
   "steps-test": ["jobId", "stepId"],
   "proofs-test": ["jobId", "stepId"],
   "workers-test": ["developer", "repo"],
+  "balance-test": ["id"],
   "rate-limit-test": ["key"],
 };
 
@@ -110,17 +113,32 @@ function decodeS3PresignedUrl(rawUrl: string): {
   };
 }
 
+export interface RecordedSequencerAction {
+  task?: string;
+  action?: string;
+  jobId?: string;
+  handoverCount?: number;
+}
+
 export const mockAwsHarness = {
   active: false,
   tables: new Map<string, Map<string, Record<string, any>>>(),
   s3Objects: new Map<string, StoredS3Object>(),
   presignedFetches: [] as RecordedPresignedFetch[],
   asyncLambdaCalls: [] as RecordedAsyncLambdaCall[],
+  sequencerActionLog: [] as RecordedSequencerAction[],
   sequencerCalls: 0,
   failNextSequencerCalls: 0,
+  dropNextSequencerResponses: 0,
+  overrideNextSequencerResponse: undefined as any,
+  failNextAsyncLambdaCalls: 0,
   failNextDynamoCalls: 0,
+  failNextDynamoUpdates: 0,
   sequencerHandler: undefined as
     | ((event: any, context: Context) => Promise<any>)
+    | undefined,
+  workerSyncHandler: undefined as
+    | ((fnName: string, payload: any) => Promise<any>)
     | undefined,
 
   reset() {
@@ -128,9 +146,15 @@ export const mockAwsHarness = {
     this.s3Objects.clear();
     this.presignedFetches = [];
     this.asyncLambdaCalls = [];
+    this.sequencerActionLog = [];
     this.sequencerCalls = 0;
     this.failNextSequencerCalls = 0;
+    this.dropNextSequencerResponses = 0;
+    this.overrideNextSequencerResponse = undefined;
+    this.failNextAsyncLambdaCalls = 0;
     this.failNextDynamoCalls = 0;
+    this.failNextDynamoUpdates = 0;
+    this.workerSyncHandler = undefined;
   },
 
   getTable(name: string): Map<string, Record<string, any>> {
@@ -216,6 +240,10 @@ const origLambdaSend = LambdaClient.prototype.send;
   const parsedPayload = payloadStr ? JSON.parse(payloadStr) : {};
 
   if (invocationType === "Event") {
+    if (mockAwsHarness.failNextAsyncLambdaCalls > 0) {
+      mockAwsHarness.failNextAsyncLambdaCalls--;
+      throw new Error("Simulated async Lambda invoke failure");
+    }
     mockAwsHarness.asyncLambdaCalls.push({
       functionName: fnName,
       payload: parsedPayload,
@@ -228,9 +256,24 @@ const origLambdaSend = LambdaClient.prototype.send;
 
   if (fnName.endsWith("-sequencer")) {
     mockAwsHarness.sequencerCalls++;
+    mockAwsHarness.sequencerActionLog.push({
+      task: parsedPayload?.task,
+      action: parsedPayload?.action,
+      jobId: parsedPayload?.jobId,
+      handoverCount: parsedPayload?.handoverCount,
+    });
     if (mockAwsHarness.failNextSequencerCalls > 0) {
       mockAwsHarness.failNextSequencerCalls--;
       throw new Error("Simulated sequencer Lambda throttle/timeout");
+    }
+    if (mockAwsHarness.overrideNextSequencerResponse !== undefined) {
+      const override = mockAwsHarness.overrideNextSequencerResponse;
+      mockAwsHarness.overrideNextSequencerResponse = undefined;
+      return {
+        StatusCode: 200,
+        $metadata: { requestId: `mock-seq-${mockAwsHarness.sequencerCalls}` },
+        Payload: Buffer.from(JSON.stringify(override), "utf8"),
+      };
     }
     if (!mockAwsHarness.sequencerHandler) {
       throw new Error("mockAwsHarness.sequencerHandler not configured");
@@ -239,9 +282,25 @@ const origLambdaSend = LambdaClient.prototype.send;
       parsedPayload,
       mockLambdaContext
     );
+    if (mockAwsHarness.dropNextSequencerResponses > 0) {
+      mockAwsHarness.dropNextSequencerResponses--;
+      throw new Error("Simulated dropped sequencer response after execution");
+    }
     return {
       StatusCode: 200,
       $metadata: { requestId: `mock-seq-${mockAwsHarness.sequencerCalls}` },
+      Payload: Buffer.from(JSON.stringify(res), "utf8"),
+    };
+  }
+
+  if (mockAwsHarness.workerSyncHandler && fnName.includes("-worker-")) {
+    const res = await mockAwsHarness.workerSyncHandler(fnName, parsedPayload);
+    if (res === undefined) {
+      throw new Error("Simulated worker container exit during RequestResponse");
+    }
+    return {
+      StatusCode: 200,
+      $metadata: { requestId: `mock-worker-sync` },
       Payload: Buffer.from(JSON.stringify(res), "utf8"),
     };
   }
@@ -311,6 +370,10 @@ const origDynamoSend = DynamoDBClient.prototype.send;
   }
 
   if (cmdName === "UpdateItemCommand") {
+    if (mockAwsHarness.failNextDynamoUpdates > 0) {
+      mockAwsHarness.failNextDynamoUpdates--;
+      throw new Error("Simulated DynamoDB UpdateItem failure");
+    }
     const key = unmarshall(input.Key);
     const mapKey = makeItemKey(tableName, key);
     const existing = table.get(mapKey);
@@ -340,7 +403,7 @@ const origDynamoSend = DynamoDBClient.prototype.send;
       };
     }
 
-    // Generic SET clauses (e.g. workerLifecycle start / Jobs.updateStatus)
+    // Generic SET / ADD clauses (workerLifecycle handover/start, getWorkerEnv, stale finalization, Jobs.updateStatus)
     if (cond.includes("attribute_exists(id)") && !existing) {
       throw conditionalCheckError();
     }
@@ -351,14 +414,83 @@ const origDynamoSend = DynamoDBClient.prototype.send;
       throw conditionalCheckError();
     }
     if (
+      cond.includes("#S = :started") &&
+      existing?.jobStatus !== vals[":started"]
+    ) {
+      throw conditionalCheckError();
+    }
+    if (
       cond.includes("attribute_not_exists(#WS)") &&
       existing?.workerStartedAt !== undefined
     ) {
       throw conditionalCheckError();
     }
+    if (
+      cond.includes("attribute_not_exists(timeStarted)") &&
+      existing?.timeStarted !== undefined
+    ) {
+      throw conditionalCheckError();
+    }
+    if (
+      cond.includes("attribute_not_exists(chargedAt)") &&
+      existing?.chargedAt !== undefined
+    ) {
+      throw conditionalCheckError();
+    }
+    if (
+      cond.includes("attribute_not_exists(#SF)") &&
+      existing?.staleFinalizedAt !== undefined
+    ) {
+      throw conditionalCheckError();
+    }
+    if (cond.includes("(attribute_not_exists(#HC) OR #HC = :expected)")) {
+      if (
+        existing?.handoverCount !== undefined &&
+        existing.handoverCount !== vals[":expected"]
+      ) {
+        throw conditionalCheckError();
+      }
+    } else if (cond.includes("#HC = :expected")) {
+      if (existing?.handoverCount !== vals[":expected"]) {
+        throw conditionalCheckError();
+      }
+    }
+    if (cond.includes("(attribute_not_exists(#HC) OR #HC = :hc)")) {
+      if (
+        existing?.handoverCount !== undefined &&
+        existing.handoverCount !== vals[":hc"]
+      ) {
+        throw conditionalCheckError();
+      }
+    } else if (cond.includes("#HC = :hc")) {
+      if (existing?.handoverCount !== vals[":hc"]) {
+        throw conditionalCheckError();
+      }
+    }
+    if (cond.includes("#HC = :next")) {
+      if (existing?.handoverCount !== vals[":next"]) {
+        throw conditionalCheckError();
+      }
+    }
+    if (cond.includes("NOT contains(#USED, :nonce)")) {
+      const usedAttr = names["#USED"] ?? "usedEnvNonces";
+      const curUsed = existing?.[usedAttr];
+      const nonce = vals[":nonce"];
+      if (curUsed instanceof Set && curUsed.has(nonce)) {
+        throw conditionalCheckError();
+      }
+      if (Array.isArray(curUsed) && curUsed.includes(nonce)) {
+        throw conditionalCheckError();
+      }
+    }
+
     const updated: Record<string, any> = existing ? { ...existing } : { ...key };
-    if (expr.trim().toUpperCase().startsWith("SET ")) {
-      const assignments = expr.trim().slice(4).split(",");
+    const trimmedExpr = expr.trim();
+    const setMatch = /\bSET\s+([\s\S]*?)(?=\s+\b(?:ADD|REMOVE|DELETE)\b|$)/i.exec(
+      trimmedExpr
+    );
+    if (setMatch) {
+      const assignments = setMatch[1].split(",");
       for (const rawAssign of assignments) {
         const eqIdx = rawAssign.indexOf("=");
         if (eqIdx === -1) continue;
@@ -367,6 +499,31 @@ const origDynamoSend = DynamoDBClient.prototype.send;
         const attrName = names[lhs] ?? lhs;
         if (rhs in vals) {
           updated[attrName] = vals[rhs];
+        }
+      }
+    }
+    const addMatch = /\bADD\s+([\s\S]*?)(?=\s+\b(?:SET|REMOVE|DELETE)\b|$)/i.exec(
+      trimmedExpr
+    );
+    if (addMatch) {
+      const additions = addMatch[1].split(",");
+      for (const rawAdd of additions) {
+        const parts = rawAdd.trim().split(/\s+/);
+        if (parts.length < 2) continue;
+        const attrName = names[parts[0]] ?? parts[0];
+        const addVal = vals[parts[1]];
+        if (addVal instanceof Set) {
+          const cur =
+            updated[attrName] instanceof Set
+              ? new Set(updated[attrName])
+              : Array.isArray(updated[attrName])
+              ? new Set(updated[attrName])
+              : new Set<any>();
+          for (const elem of addVal) cur.add(elem);
+          updated[attrName] = cur;
+        } else if (typeof addVal === "number") {
+          const cur = typeof updated[attrName] === "number" ? updated[attrName] : 0;
+          updated[attrName] = cur + addVal;
         }
       }
     }
@@ -381,10 +538,23 @@ const origDynamoSend = DynamoDBClient.prototype.send;
     const vals = input.ExpressionAttributeValues
       ? unmarshall(input.ExpressionAttributeValues)
       : {};
+    const eqBeginsMatch =
+      /^(\w+)\s*=\s*(:\w+)\s+AND\s+begins_with\((\w+),\s*(:\w+)\)$/i.exec(
+        cond.trim()
+      );
     const eqMatch = /^(\w+)\s*=\s*(:\w+)$/.exec(cond.trim());
     const matched: Record<string, any>[] = [];
     for (const item of table.values()) {
-      if (eqMatch) {
+      if (eqBeginsMatch) {
+        const [, attr1, val1, attr2, val2] = eqBeginsMatch;
+        if (
+          item[attr1] === vals[val1] &&
+          typeof item[attr2] === "string" &&
+          item[attr2].startsWith(String(vals[val2]))
+        ) {
+          matched.push(item);
+        }
+      } else if (eqMatch) {
         const [, attr, placeholder] = eqMatch;
         if (item[attr] === vals[placeholder]) matched.push(item);
       } else {

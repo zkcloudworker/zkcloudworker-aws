@@ -22,15 +22,20 @@ import { Workers } from "./src/table/workers.js";
 import { KeyValue, saveSystemDataByKey } from "./src/table/kv.js";
 import { charge, getBalance } from "./src/table/balance.js";
 import {
+  computeBrokerToken,
   computeChargeAuthToken,
+  computeEnvCapabilityToken,
   computeNatsAuthToken,
   InternalJobData,
+  serializeSafeJson,
   stripInternalJobFields,
   verifyAndExtractEnvTokenNonce,
   verifyBrokerToken,
   verifyJobAuthorization,
   verifySequencerInternalToken,
+  WORKER_DEAD_JOB_TIMEOUT_MS,
 } from "./src/api/job-auth.js";
+import { MAX_WORKER_HANDOVERS } from "./src/api/worker.js";
 import { callLambda } from "./src/lambda/lambda.js";
 import { loadWorkerEnvForControlPlane } from "./src/storage/worker-env.js";
 import { S3File } from "./src/storage/s3.js";
@@ -139,10 +144,11 @@ const run = async (event: any, context: Context) => {
     const jobsTableName = process.env.JOBS_TABLE!;
     const jobsTable = new Jobs(jobsTableName);
 
-    // CRITICAL-4 + CRITICAL-5 + MEDIUM-2: Brokered worker lifecycle (requires scope="worker-lifecycle" token)
+    // Brokered worker lifecycle (requires scope="worker-lifecycle" token bound to handoverCount)
     if (task === "workerLifecycle") {
       const {
         action,
+        command,
         id,
         jobId,
         developer,
@@ -155,18 +161,26 @@ const run = async (event: any, context: Context) => {
         error,
         shouldCharge,
       } = event ?? {};
+      const rawHandoverCount = event?.handoverCount;
+      const handoverCount =
+        rawHandoverCount === undefined ? 0 : rawHandoverCount;
       if (
         typeof id !== "string" ||
         !isValidSafeId(jobId) ||
         !isValidDeveloper(developer) ||
         !isValidRepo(repo) ||
         !isSupportedChain(chain) ||
+        typeof handoverCount !== "number" ||
+        !Number.isInteger(handoverCount) ||
+        handoverCount < 0 ||
+        handoverCount > MAX_WORKER_HANDOVERS ||
         !verifyBrokerToken({
           scope: "worker-lifecycle",
           token: lifecycleToken,
           id,
           jobId,
           stepId: "",
+          handoverCount,
           developer,
           repo,
           chain,
@@ -180,6 +194,140 @@ const run = async (event: any, context: Context) => {
         return { ok: false, error: "error: job not found" };
       }
 
+      if (action === "handover") {
+        if (command !== "execute" && command !== "task") {
+          return { ok: false, error: "error: unsupported handover command" };
+        }
+        if (handoverCount >= MAX_WORKER_HANDOVERS) {
+          return {
+            ok: false,
+            error: "error: maximum worker handovers reached",
+          };
+        }
+        if (job.jobStatus !== "created") {
+          return { ok: false, error: "job is not in created status" };
+        }
+        if (Date.now() - job.timeCreated > MAX_BROKER_JOB_AGE_MS) {
+          return { ok: false, error: "job is too old" };
+        }
+        const cloudChain = chainName(chain);
+        if (!cloudChain) {
+          return { ok: false, error: "error: unsupported chain" };
+        }
+        const nextHandoverCount = handoverCount + 1;
+        try {
+          await jobsTable.client.send(
+            new UpdateItemCommand({
+              TableName: jobsTableName,
+              Key: marshall({ id, jobId }),
+              UpdateExpression: "SET #HC = :next",
+              ConditionExpression:
+                handoverCount === 0
+                  ? "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#WS) AND attribute_not_exists(timeStarted) AND attribute_not_exists(chargedAt) AND (attribute_not_exists(#HC) OR #HC = :expected)"
+                  : "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#WS) AND attribute_not_exists(timeStarted) AND attribute_not_exists(chargedAt) AND #HC = :expected",
+              ExpressionAttributeNames: {
+                "#S": "jobStatus",
+                "#WS": "workerStartedAt",
+                "#HC": "handoverCount",
+              },
+              ExpressionAttributeValues: marshall({
+                ":created": "created",
+                ":expected": handoverCount,
+                ":next": nextHandoverCount,
+              }),
+            })
+          );
+        } catch (condErr: any) {
+          if (condErr?.name === "ConditionalCheckFailedException") {
+            return {
+              ok: false,
+              error: "job already started, handed over, or terminal",
+            };
+          }
+          throw condErr;
+        }
+
+        const nextEnvToken = computeEnvCapabilityToken({
+          id,
+          jobId,
+          developer,
+          repo,
+        });
+        const nextLifecycleToken = computeBrokerToken({
+          scope: "worker-lifecycle",
+          id,
+          jobId,
+          stepId: "",
+          handoverCount: nextHandoverCount,
+          developer,
+          repo,
+          chain,
+        });
+        const nextBrokerToken = computeBrokerToken({
+          scope: "cloud",
+          id,
+          jobId,
+          stepId: "",
+          developer,
+          repo,
+          chain,
+        });
+        const invoked = await callLambda(
+          "worker-" + cloudChain,
+          serializeSafeJson({
+            command,
+            id,
+            jobId,
+            developer,
+            repo,
+            args: job.args,
+            chain,
+            handoverCount: nextHandoverCount,
+            envToken: nextEnvToken,
+            lifecycleToken: nextLifecycleToken,
+            brokerToken: nextBrokerToken,
+          })
+        );
+        if (!invoked) {
+          // Roll back handoverCount so the calling container can fall back and run the job
+          try {
+            await jobsTable.client.send(
+              new UpdateItemCommand({
+                TableName: jobsTableName,
+                Key: marshall({ id, jobId }),
+                UpdateExpression: "SET #HC = :prev",
+                ConditionExpression:
+                  "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND #HC = :next",
+                ExpressionAttributeNames: {
+                  "#S": "jobStatus",
+                  "#HC": "handoverCount",
+                },
+                ExpressionAttributeValues: marshall({
+                  ":created": "created",
+                  ":prev": handoverCount,
+                  ":next": nextHandoverCount,
+                }),
+              })
+            );
+          } catch (rollbackErr) {
+            console.error("workerLifecycle handover rollback error:", {
+              id,
+              jobId,
+              rollbackErr,
+            });
+          }
+          return {
+            ok: false,
+            error: "error: failed to re-invoke worker Lambda",
+          };
+        }
+        return {
+          ok: true,
+          handedOver: true,
+          nextHandoverCount,
+        };
+      }
+
       if (action === "start") {
         if (job.jobStatus === "failed") {
           return { ok: false, skip: true, error: "job is failed" };
@@ -190,7 +338,7 @@ const run = async (event: any, context: Context) => {
         if (Date.now() - job.timeCreated > MAX_BROKER_JOB_AGE_MS) {
           return { ok: false, skip: true, error: "job is too old" };
         }
-        // CRITICAL-4 + MEDIUM-2: Atomically claim created -> started once so replay & duplicate async Event delivery cannot reset timeStarted or kill a live job
+        // Atomically claim created -> started once and require handoverCount parity
         const startTs = Date.now();
         try {
           await jobsTable.client.send(
@@ -199,14 +347,18 @@ const run = async (event: any, context: Context) => {
               Key: marshall({ id, jobId }),
               UpdateExpression: "SET #WS = :now",
               ConditionExpression:
-                "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#WS) AND attribute_not_exists(timeStarted) AND attribute_not_exists(chargedAt)",
+                handoverCount === 0
+                  ? "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#WS) AND attribute_not_exists(timeStarted) AND attribute_not_exists(chargedAt) AND (attribute_not_exists(#HC) OR #HC = :hc)"
+                  : "attribute_exists(id) AND attribute_exists(jobId) AND #S = :created AND attribute_not_exists(#WS) AND attribute_not_exists(timeStarted) AND attribute_not_exists(chargedAt) AND #HC = :hc",
               ExpressionAttributeNames: {
                 "#S": "jobStatus",
                 "#WS": "workerStartedAt",
+                "#HC": "handoverCount",
               },
               ExpressionAttributeValues: marshall({
                 ":created": "created",
                 ":now": startTs,
+                ":hc": handoverCount,
               }),
             })
           );
@@ -215,7 +367,7 @@ const run = async (event: any, context: Context) => {
             return {
               ok: false,
               skip: true,
-              error: "job already started or terminal",
+              error: "job already started, handed over, or terminal",
             };
           }
           throw condErr;
@@ -235,7 +387,7 @@ const run = async (event: any, context: Context) => {
             developer,
             repo,
             timeStarted: startTs,
-            timeoutMs: 17 * 60 * 1000,
+            timeoutMs: WORKER_DEAD_JOB_TIMEOUT_MS,
             penaltyMs: 900_000,
             isRecursive: false,
           })

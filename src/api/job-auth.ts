@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import type { JobData } from "@silvana-one/prover";
 import type { Jobs } from "../table/jobs.js";
 
+export const WORKER_DEAD_JOB_TIMEOUT_MS = Math.round(15.5 * 60 * 1000); // 15.5 minutes (930,000 ms)
+export const DEAD_WORKER_JOB_ERROR =
+  "error: worker timed out or stopped before completing the job; you can send the job again";
+
 export type InternalJobData = JobData & {
   chargeToken?: string;
   parentJobId?: string;
@@ -9,6 +13,8 @@ export type InternalJobData = JobData & {
   chargedDuration?: number;
   sequencerStartedAt?: number;
   workerStartedAt?: number;
+  handoverCount?: number;
+  staleFinalizedAt?: number;
   stepFailedAt?: number;
   agentEnvLoaded?: boolean;
   usedEnvNonces?: Set<string> | string[];
@@ -153,6 +159,7 @@ export function computeBrokerToken(params: {
   id: string;
   jobId: string;
   stepId?: string;
+  handoverCount?: number;
   developer: string;
   repo: string;
   chain: string;
@@ -161,7 +168,19 @@ export function computeBrokerToken(params: {
   const secret = getInternalHmacSecret();
   if (!secret) return undefined;
   const expiresAt = Date.now() + (params.ttlMs ?? 17 * 60 * 1000);
-  const stepPart = params.stepId ?? "";
+  const rawHandovers = params.handoverCount ?? 0;
+  if (
+    params.scope === "worker-lifecycle" &&
+    (!Number.isInteger(rawHandovers) || rawHandovers < 0)
+  ) {
+    throw new Error(`Invalid handoverCount: ${String(params.handoverCount)}`);
+  }
+  const stepPart =
+    params.scope === "worker-lifecycle"
+      ? rawHandovers > 0
+        ? `ho:${rawHandovers}`
+        : ""
+      : (params.stepId ?? "");
   const mac = crypto
     .createHmac("sha256", secret)
     .update(
@@ -177,6 +196,7 @@ export function verifyBrokerToken(params: {
   id: string;
   jobId: string;
   stepId?: string;
+  handoverCount?: number;
   developer: string;
   repo: string;
   chain: string;
@@ -191,7 +211,21 @@ export function verifyBrokerToken(params: {
   const expiresAt = Number(expiresStr);
   if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
 
-  const stepPart = params.stepId ?? "";
+  const rawHandovers = params.handoverCount ?? 0;
+  if (
+    params.scope === "worker-lifecycle" &&
+    (typeof rawHandovers !== "number" ||
+      !Number.isInteger(rawHandovers) ||
+      rawHandovers < 0)
+  ) {
+    return false;
+  }
+  const stepPart =
+    params.scope === "worker-lifecycle"
+      ? rawHandovers > 0
+        ? `ho:${rawHandovers}`
+        : ""
+      : (params.stepId ?? "");
   const expectedMac = crypto
     .createHmac("sha256", secret)
     .update(
@@ -410,6 +444,8 @@ export function stripInternalJobFields<T extends JobData>(job: T): JobData {
   delete copy.chargedDuration;
   delete copy.sequencerStartedAt;
   delete copy.workerStartedAt;
+  delete copy.handoverCount;
+  delete copy.staleFinalizedAt;
   delete copy.stepFailedAt;
   delete copy.agentEnvLoaded;
   delete copy.usedEnvNonces;

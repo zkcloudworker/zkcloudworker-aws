@@ -2,8 +2,20 @@ import type { Context } from "aws-lambda";
 import { verifyJWT } from "./src/api/jwt.js";
 import { Sequencer } from "./src/api/sequencer.js";
 import { Jobs } from "./src/table/jobs.js";
-import { execute, executeSync, createExecuteJob } from "./src/api/execute.js";
-import { canRunExecuteSyncInProcess } from "./src/api/worker.js";
+import {
+  execute,
+  executeSync,
+  createExecuteJob,
+  finalizeStaleStartedWorkerJob,
+} from "./src/api/execute.js";
+import {
+  canRunExecuteSyncInProcess,
+  checkWarmO1jsContainerHandover,
+  getContainerJobsRunCount,
+  getLoadedO1jsAgentKey,
+  incrementContainerJobsRunCount,
+  MAX_WORKER_HANDOVERS,
+} from "./src/api/worker.js";
 import { createRecursiveProofJob } from "./src/api/recursive.js";
 import { CloudWorker } from "./src/api/cloud.js";
 import { getPresignedUrl } from "./src/storage/presigned.js";
@@ -48,9 +60,20 @@ const savedReallyExit: ((code?: number) => never) | undefined =
 const savedProcessExit = process.exit.bind(process);
 const savedProcessKill = process.kill.bind(process);
 const savedPid = process.pid;
+const savedMemoryRss = process.memoryUsage.rss.bind(process.memoryUsage);
 
-// LOW-1: Remember if an in-process sync run requested recycling of this warm container
+// Track container taint / deferred verifyCompile exit across invocations
 let syncTaintedContainer = false;
+let pendingVerifyContainerExit = false;
+
+function logContainerStateAtJobStart(handovers: number): void {
+  const loadedAgent = getLoadedO1jsAgentKey() ?? "none";
+  const rssMB = Math.round(savedMemoryRss() / (1024 * 1024));
+  const jobsRun = getContainerJobsRunCount();
+  console.log(
+    `worker container state at job start: loadedAgent=${loadedAgent} rssMB=${rssMB} jobsRun=${jobsRun} handovers=${handovers}`
+  );
+}
 
 const EXECUTE_SYNC_CHILD_TIMEOUT_MS = 21_000;
 
@@ -951,6 +974,15 @@ const api = async (event: any, _context: Context) => {
               body: "error: No jobId",
             };
           }
+          try {
+            await finalizeStaleStartedWorkerJob({ id, jobId });
+          } catch (finalizeErr: any) {
+            console.error("jobResult: finalizeStaleStartedWorkerJob error", {
+              id,
+              jobId,
+              error: finalizeErr?.message ?? String(finalizeErr),
+            });
+          }
           const sequencer = new Sequencer({
             jobsTable: process.env.JOBS_TABLE!,
             stepsTable: process.env.STEPS_TABLE!,
@@ -1065,6 +1097,18 @@ const api = async (event: any, _context: Context) => {
 };
 
 const worker = async (event: any, context: Context) => {
+  if (pendingVerifyContainerExit) {
+    // Only a repeated verifyCompile may end the container: its caller sends it again.
+    // Any other event would be lost, because worker events are never repeated.
+    if (event?.command === "verifyCompile") {
+      console.warn(
+        "[INTENTIONAL_CONTAINER_RECYCLE] Completing deferred container exit after verifyCompile busy response",
+        { awsRequestId: context?.awsRequestId }
+      );
+      terminateContainerHard();
+    }
+    pendingVerifyContainerExit = false;
+  }
   const envToken =
     event && typeof event.envToken === "string" && event.envToken.length > 0
       ? event.envToken
@@ -1081,10 +1125,24 @@ const worker = async (event: any, context: Context) => {
     event.brokerToken.length > 0
       ? event.brokerToken
       : undefined;
+  const rawHandoverCount = event?.handoverCount;
+  const handoverCountValid =
+    rawHandoverCount === undefined ||
+    (typeof rawHandoverCount === "number" &&
+      Number.isInteger(rawHandoverCount) &&
+      rawHandoverCount >= 0 &&
+      rawHandoverCount <= MAX_WORKER_HANDOVERS);
+  const handoverCount =
+    rawHandoverCount === undefined
+      ? 0
+      : typeof rawHandoverCount === "number"
+      ? rawHandoverCount
+      : -1;
   if (event && typeof event === "object") {
     if ("envToken" in event) delete event.envToken;
     if ("lifecycleToken" in event) delete event.lifecycleToken;
     if ("brokerToken" in event) delete event.brokerToken;
+    if ("handoverCount" in event) delete event.handoverCount;
     if ("workerEnv" in event) delete event.workerEnv;
   }
 
@@ -1126,6 +1184,27 @@ const worker = async (event: any, context: Context) => {
     if (command === "verifyCompile") {
       if (!developer || !repo || !version || !chain) {
         return { ok: false, error: "error: invalid verifyCompile payload" };
+      }
+      const loadedAgent = getLoadedO1jsAgentKey();
+      if (loadedAgent !== undefined || syncTaintedContainer) {
+        const busyAgent = loadedAgent ?? "sync-tainted";
+        pendingVerifyContainerExit = true;
+        console.warn(
+          "[INTENTIONAL_CONTAINER_RECYCLE] Refusing verifyCompile in container holding loaded o1js agent; ending container after response",
+          {
+            awsRequestId: context?.awsRequestId,
+            developer,
+            repo,
+            version,
+            loadedAgent: busyAgent,
+          }
+        );
+        return {
+          ok: false,
+          busy: true,
+          loadedAgent: busyAgent,
+          error: "error: worker container holds a loaded o1js agent",
+        };
       }
       return await runVerifyCompileOnWorker({
         developer,
@@ -1174,13 +1253,14 @@ const worker = async (event: any, context: Context) => {
         logStreams: [logStream],
       };
 
+      logContainerStateAtJobStart(0);
       // HIGH-1 + LOW-2: Isolate non-DFST (e.g. @staketab/nameservice) and cross-agent executeSync
       // in a 27s child process so warm parent containers are never poisoned and ESM/o1js caches never collide.
       const runInProcess =
         !syncTaintedContainer &&
         (await canRunExecuteSyncInProcess({ developer, repo }));
       if (!runInProcess) {
-        return await runExecuteSyncInChildProcess({
+        const syncChildOutcome = await runExecuteSyncInChildProcess({
           developer,
           repo,
           job: syncJob,
@@ -1189,6 +1269,8 @@ const worker = async (event: any, context: Context) => {
           brokerToken,
           logStream,
         });
+        incrementContainerJobsRunCount();
+        return syncChildOutcome;
       }
 
       // LOW-2: Arm 27s OS-thread watchdog even on warm in-process DFST executeSync
@@ -1203,6 +1285,7 @@ const worker = async (event: any, context: Context) => {
         envToken,
         brokerToken,
       });
+      incrementContainerJobsRunCount();
       if (outcome.ok) {
         if (outcome.mustRecycleContainer) {
           syncTaintedContainer = true;
@@ -1232,13 +1315,85 @@ const worker = async (event: any, context: Context) => {
         );
         return { statusCode: 200, body: "error: unsupported worker command" };
       }
-      if (!lifecycleToken || !brokerToken) {
-        console.error("worker: missing lifecycleToken or brokerToken");
+      if (!lifecycleToken || !brokerToken || !handoverCountValid) {
+        console.error(
+          "worker: missing lifecycleToken/brokerToken or invalid handoverCount"
+        );
         return { statusCode: 200, body: "error: unauthorized worker event" };
       }
 
-      // CRITICAL-4 + CRITICAL-5 + MEDIUM-2 + R9 HIGH-2: Start job via trusted sequencer broker
-      // (sequencer also reads & deletes any S3 job.filename payload and returns transactions)
+      // Before starting the job, hand it over to another container if this one already holds
+      // a different o1js agent (or a different version/deployment of the same o1js agent).
+      if (command === "execute" || command === "task") {
+        const handoverCheck = await checkWarmO1jsContainerHandover({
+          developer,
+          repo,
+          handoverCount,
+          forceIfO1js: syncTaintedContainer,
+        });
+        if (handoverCheck.shouldHandOver) {
+          console.log("worker: requesting pre-start handover to fresh container", {
+            id,
+            jobId,
+            developer,
+            repo,
+            chain,
+            handoverCount,
+            loadedAgent: handoverCheck.loadedAgentKey,
+            incomingAgent: handoverCheck.incomingAgentKey,
+          });
+          const handoverRes = await callLambdaSync<{
+            ok?: boolean;
+            handedOver?: boolean;
+            nextHandoverCount?: number;
+            error?: string;
+          }>(
+            "sequencer",
+            serializeSafeJson({
+              task: "workerLifecycle",
+              action: "handover",
+              command,
+              id,
+              jobId,
+              developer,
+              repo,
+              chain,
+              handoverCount,
+              lifecycleToken,
+            }),
+            15_000
+          );
+          if (handoverRes?.ok === true && handoverRes.handedOver === true) {
+            console.warn(
+              "[INTENTIONAL_CONTAINER_RECYCLE] Handed over job to another container before start; any SQS DLQ entry for this awsRequestId is expected",
+              {
+                awsRequestId: context?.awsRequestId,
+                jobId,
+                developer,
+                repo,
+                handoverCount,
+                nextHandoverCount: handoverRes.nextHandoverCount,
+                loadedAgent: handoverCheck.loadedAgentKey,
+                incomingAgent: handoverCheck.incomingAgentKey,
+              }
+            );
+            terminateContainerHard();
+          }
+          console.warn(
+            "worker: pre-start handover declined or unanswered; running job in current container",
+            {
+              id,
+              jobId,
+              developer,
+              repo,
+              handoverCount,
+              reason: handoverRes?.error ?? "no response",
+            }
+          );
+        }
+      }
+
+      // Start job via trusted sequencer broker (reads & removes any S3 job.filename payload)
       const startRes = await callLambdaSync<{
         ok?: boolean;
         skip?: boolean;
@@ -1255,6 +1410,7 @@ const worker = async (event: any, context: Context) => {
           developer,
           repo,
           chain,
+          handoverCount,
           lifecycleToken,
           logStream,
         }),
@@ -1269,6 +1425,7 @@ const worker = async (event: any, context: Context) => {
         return false;
       }
       lifecycleStarted = true;
+      logContainerStateAtJobStart(handoverCount);
 
       // CRITICAL-4(b): Spawn isolated V8 watchdog thread BEFORE importing/running any untrusted agent code
       watchdog = createHardKillWatchdog();
@@ -1371,9 +1528,9 @@ const worker = async (event: any, context: Context) => {
             });
             shouldRestart = execRes.shouldRestart || syncTaintedContainer;
           }
+          incrementContainerJobsRunCount();
           jobOutcomeOk = execRes.ok;
-          // CRITICAL-4(b): Arm OS-thread hard-kill watchdog BEFORE calling sequencer finish so an in-process
-          // https/LambdaClient/Promise hook cannot stall after reporting finish to get free compute.
+          // Arm OS-thread watchdog before calling sequencer finish
           watchdog.arm(22_000);
           await callLambdaSync(
             "sequencer",
@@ -1385,6 +1542,7 @@ const worker = async (event: any, context: Context) => {
               developer,
               repo,
               chain,
+              handoverCount,
               lifecycleToken,
               ok: execRes.ok,
               result: execRes.result,
@@ -1412,6 +1570,7 @@ const worker = async (event: any, context: Context) => {
               developer,
               repo,
               chain,
+              handoverCount,
               lifecycleToken,
               ok: false,
               error: "worker: unknown command",
@@ -1458,6 +1617,7 @@ const worker = async (event: any, context: Context) => {
           developer,
           repo,
           chain,
+          handoverCount,
           lifecycleToken,
           ok: false,
           error: "worker: catch error",

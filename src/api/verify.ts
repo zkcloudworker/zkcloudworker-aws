@@ -38,6 +38,67 @@ import { timingSafeStringEqual } from "./job-auth.js";
 const { BUCKET, VERIFICATION_BUCKET } = process.env;
 const WORKERS_TABLE = process.env.WORKERS_TABLE!;
 const VERIFY_CHILD_TIMEOUT_MS = 600_000; // 10 minutes
+export const MAX_VERIFY_COMPILE_BUSY_RETRIES = 3;
+
+export type VerifyCompileWorkerResponse =
+  | { ok: true; compiledAnswer: VerificationAnswer }
+  | { ok: false; busy?: boolean; loadedAgent?: string; error: string };
+
+export async function invokeVerifyCompileWithRetry(params: {
+  cloudChain: string;
+  payload: Record<string, unknown>;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  invokeFn?: <T>(
+    name: string,
+    payload: string,
+    timeoutMs?: number
+  ) => Promise<T | undefined>;
+}): Promise<VerifyCompileWorkerResponse | undefined> {
+  const invoke = params.invokeFn ?? callLambdaSync;
+  const timeoutMs = params.timeoutMs ?? VERIFY_CHILD_TIMEOUT_MS;
+  const retryDelayMs = params.retryDelayMs ?? 200;
+  const serialized = JSON.stringify(params.payload);
+
+  let lastRes: VerifyCompileWorkerResponse | undefined;
+  let busyCount = 0;
+  let allowPostBusyExit = false;
+
+  while (true) {
+    lastRes = await invoke<VerifyCompileWorkerResponse>(
+      `worker-${params.cloudChain}`,
+      serialized,
+      timeoutMs
+    );
+    const isBusy = Boolean(
+      lastRes && lastRes.ok === false && lastRes.busy === true
+    );
+    if (isBusy) {
+      busyCount += 1;
+      if (busyCount > MAX_VERIFY_COMPILE_BUSY_RETRIES) {
+        return lastRes;
+      }
+      allowPostBusyExit = true;
+    } else if (lastRes === undefined && allowPostBusyExit) {
+      allowPostBusyExit = false;
+    } else {
+      return lastRes;
+    }
+    console.warn(
+      "verifyCompile: worker container busy with loaded agent, retrying",
+      {
+        busyCount,
+        maxBusyRetries: MAX_VERIFY_COMPILE_BUSY_RETRIES,
+        postBusyExit: !isBusy,
+        loadedAgent:
+          lastRes && lastRes.ok === false ? lastRes.loadedAgent : undefined,
+      }
+    );
+    if (retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+  }
+}
 
 export interface VerificationAnswer {
   name: string;
@@ -1380,13 +1441,10 @@ export async function verify(params: {
     });
 
     // Execute untrusted userMod.verify() + SmartContract.compile() ONLY on worker-<chain>
-    // (never inside deploy Lambda) so zkcloudworker-deploy-role is never exposed
-    const compileRes = await callLambdaSync<
-      | { ok: true; compiledAnswer: VerificationAnswer }
-      | { ok: false; error: string }
-    >(
-      `worker-${cloudChain}`,
-      JSON.stringify({
+    // (never inside deploy Lambda) and retry if the target container holds a loaded o1js agent.
+    const compileRes = await invokeVerifyCompileWithRetry({
+      cloudChain,
+      payload: {
         command: "verifyCompile",
         id,
         jobId,
@@ -1395,9 +1453,9 @@ export async function verify(params: {
         version: safeVersion,
         chain,
         expectedPkgDigest,
-      }),
-      VERIFY_CHILD_TIMEOUT_MS
-    );
+      },
+      timeoutMs: VERIFY_CHILD_TIMEOUT_MS,
+    });
 
     if (!compileRes || !compileRes.ok) {
       const reason =

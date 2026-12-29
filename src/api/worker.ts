@@ -20,8 +20,9 @@ import { SupportedChain } from "./chain.js";
 import { serializeSafeJson } from "./job-auth.js";
 
 const WORKERS_TABLE = process.env.WORKERS_TABLE!;
+const WORKERS_DIR_ROOT = process.env.LAMBDA_WORKERS_DIR || "/mnt/efs/worker";
 
-// H3 + HIGH-2: Capture intrinsics at module initialization before any untrusted agent runs
+// Capture intrinsics at module initialization
 const savedObjectKeys = Object.keys;
 const savedObjectEntries = Object.entries;
 const savedObjectFreeze = Object.freeze;
@@ -29,12 +30,26 @@ const savedObjectCreate = Object.create;
 const savedHasOwn = Object.prototype.hasOwnProperty;
 const savedDefineProperty = Object.defineProperty;
 
-// HIGH-1(b): Track warm container o1js agent identity so distinct o1js agents cleanly recycle
+// Track loaded o1js agent identity and completed jobs in this warm container
+export const MAX_WORKER_HANDOVERS = 3;
 let loadedO1jsAgentKey: string | undefined;
 let containerTainted = false;
+let containerJobsRunCount = 0;
 
 export function isContainerTainted(): boolean {
   return containerTainted;
+}
+
+export function getLoadedO1jsAgentKey(): string | undefined {
+  return loadedO1jsAgentKey;
+}
+
+export function getContainerJobsRunCount(): number {
+  return containerJobsRunCount;
+}
+
+export function incrementContainerJobsRunCount(): void {
+  containerJobsRunCount += 1;
 }
 
 export type O1jsVersionCheckResult =
@@ -290,12 +305,77 @@ export async function withCleanEsmGlobalRequire<T>(
   }
 }
 
+export async function checkWarmO1jsContainerHandover(params: {
+  developer: string;
+  repo: string;
+  handoverCount: number;
+  forceIfO1js?: boolean;
+}): Promise<
+  | { shouldHandOver: false; reason: string }
+  | {
+      shouldHandOver: true;
+      loadedAgentKey: string;
+      incomingAgentKey: string;
+    }
+> {
+  if (params.developer !== "DFST") {
+    return { shouldHandOver: false, reason: "non-dfst" };
+  }
+  if (loadedO1jsAgentKey === undefined && !params.forceIfO1js) {
+    return { shouldHandOver: false, reason: "empty-container" };
+  }
+  if (params.handoverCount >= MAX_WORKER_HANDOVERS) {
+    return { shouldHandOver: false, reason: "max-handovers" };
+  }
+  try {
+    const safeDeveloper = assertValidDeveloper(params.developer);
+    const safeRepo = assertValidRepo(params.repo);
+    const workersTable = new Workers(
+      process.env.WORKERS_TABLE || WORKERS_TABLE
+    );
+    const result = await workersTable.get({
+      developer: safeDeveloper,
+      repo: safeRepo,
+    });
+    if (!result || typeof result.version !== "string") {
+      return { shouldHandOver: false, reason: "worker-not-found" };
+    }
+    const version = assertValidVersion(result.version);
+    const candidateKey = `${safeDeveloper}/${safeRepo}@${version}:${result.timeDeployed ?? 0}`;
+    if (candidateKey === loadedO1jsAgentKey && !params.forceIfO1js) {
+      return { shouldHandOver: false, reason: "same-agent" };
+    }
+    const versionDir = assertPathInside(
+      WORKERS_DIR_ROOT,
+      path.join(
+        WORKERS_DIR_ROOT,
+        safeDeveloper,
+        safeRepo,
+        version.replaceAll(".", "_")
+      )
+    );
+    const o1jsCheck = await checkInstalledO1jsVersion({
+      versionDir,
+      developer: safeDeveloper,
+      repo: safeRepo,
+    });
+    if (!o1jsCheck.ok || o1jsCheck.version === undefined) {
+      return { shouldHandOver: false, reason: "no-supported-o1js" };
+    }
+    return {
+      shouldHandOver: true,
+      loadedAgentKey: loadedO1jsAgentKey ?? "sync-tainted",
+      incomingAgentKey: candidateKey,
+    };
+  } catch {
+    return { shouldHandOver: false, reason: "lookup-error" };
+  }
+}
+
 export async function canRunExecuteSyncInProcess(params: {
   developer: string;
   repo: string;
 }): Promise<boolean> {
-  // HIGH-1: Never run non-DFST sync agents (e.g. @staketab/nameservice) inside a warm parent container,
-  // and never switch to a different DFST agent inside a warm parent container during executeSync.
   if (params.developer !== "DFST" || containerTainted) {
     return false;
   }
@@ -305,7 +385,9 @@ export async function canRunExecuteSyncInProcess(params: {
   try {
     const safeDeveloper = assertValidDeveloper(params.developer);
     const safeRepo = assertValidRepo(params.repo);
-    const workersTable = new Workers(WORKERS_TABLE);
+    const workersTable = new Workers(
+      process.env.WORKERS_TABLE || WORKERS_TABLE
+    );
     const result = await workersTable.get({
       developer: safeDeveloper,
       repo: safeRepo,
@@ -331,7 +413,7 @@ export async function isWorkerExist(params: {
   } catch {
     return false;
   }
-  const workersTable = new Workers(WORKERS_TABLE);
+  const workersTable = new Workers(process.env.WORKERS_TABLE || WORKERS_TABLE);
   const result = await workersTable.get({
     developer,
     repo,
@@ -357,7 +439,7 @@ export async function getWorker(params: {
   const repo = assertValidRepo(params.repo);
   const { cloud, id, jobId, envToken } = params;
   (process as any).noDeprecation = true;
-  const workersTable = new Workers(WORKERS_TABLE);
+  const workersTable = new Workers(process.env.WORKERS_TABLE || WORKERS_TABLE);
   const result = await workersTable.get({
     developer,
     repo,
@@ -398,10 +480,9 @@ export async function getWorker(params: {
     }
   }
 
-  const workersDirRoot = "/mnt/efs/worker";
   const versionDir = assertPathInside(
-    workersDirRoot,
-    path.join(workersDirRoot, developer, repo, version.replaceAll(".", "_"))
+    WORKERS_DIR_ROOT,
+    path.join(WORKERS_DIR_ROOT, developer, repo, version.replaceAll(".", "_"))
   );
 
   // P2: Check installed o1js version BEFORE loading env or importing agent modules

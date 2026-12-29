@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { marshall } from "@aws-sdk/util-dynamodb";
 import {
   Memory,
   JobData,
@@ -35,7 +37,9 @@ import {
   computeBrokerToken,
   computeChargeAuthToken,
   computeEnvCapabilityToken,
+  DEAD_WORKER_JOB_ERROR,
   InternalJobData,
+  WORKER_DEAD_JOB_TIMEOUT_MS,
 } from "./job-auth.js";
 
 initializeRateLimiter({
@@ -450,6 +454,7 @@ export async function createExecuteJob(params: {
           id,
           jobId,
           stepId: "",
+          handoverCount: 0,
           developer,
           repo,
           chain,
@@ -473,6 +478,7 @@ export async function createExecuteJob(params: {
             repo,
             args,
             chain,
+            handoverCount: 0,
             envToken,
             lifecycleToken,
             brokerToken,
@@ -708,4 +714,108 @@ export async function execute(params: {
       shouldRestart: Boolean(isContainerTainted() || developer !== "DFST"),
     };
   }
+}
+
+// Finalize a stale ordinary worker job once it exceeds the 15.5-minute worker limit
+// (shared by API jobResult polling so waiting callers do not wait for the 5-minute tasks cron).
+export async function finalizeStaleStartedWorkerJob(params: {
+  id: string;
+  jobId: string;
+  now?: number;
+  timeoutMs?: number;
+}): Promise<boolean> {
+  const jobsTableName = process.env.JOBS_TABLE;
+  if (!jobsTableName) return false;
+  const now = params.now ?? Date.now();
+  const timeoutMs = params.timeoutMs ?? WORKER_DEAD_JOB_TIMEOUT_MS;
+  const jobsTable = new Jobs(jobsTableName);
+
+  const job = (await jobsTable.get({
+    id: params.id,
+    jobId: params.jobId,
+  })) as InternalJobData | undefined;
+  if (
+    !job ||
+    job.jobStatus !== "started" ||
+    job.chargedAt !== undefined ||
+    job.staleFinalizedAt !== undefined ||
+    job.sequencerStartedAt !== undefined ||
+    typeof job.workerStartedAt !== "number" ||
+    !Number.isFinite(job.workerStartedAt)
+  ) {
+    return false;
+  }
+  if (now - job.workerStartedAt <= timeoutMs) {
+    return false;
+  }
+
+  try {
+    await jobsTable.client.send(
+      new UpdateItemCommand({
+        TableName: jobsTableName,
+        Key: marshall({ id: params.id, jobId: params.jobId }),
+        UpdateExpression: "SET #SF = :now",
+        ConditionExpression:
+          "attribute_exists(id) AND attribute_exists(jobId) AND #S = :started AND attribute_not_exists(#SF) AND attribute_not_exists(chargedAt)",
+        ExpressionAttributeNames: {
+          "#S": "jobStatus",
+          "#SF": "staleFinalizedAt",
+        },
+        ExpressionAttributeValues: marshall({
+          ":started": "started",
+          ":now": now,
+        }),
+      })
+    );
+  } catch (condErr: any) {
+    if (condErr?.name === "ConditionalCheckFailedException") {
+      return false;
+    }
+    throw condErr;
+  }
+
+  const billMs = job.agentEnvLoaded === true ? 900_000 : 0;
+  console.warn("finalizeStaleStartedWorkerJob: finalizing timed-out worker job", {
+    id: params.id,
+    jobId: params.jobId,
+    elapsedMs: now - job.workerStartedAt,
+    billMs,
+  });
+  await jobsTable.updateStatus({
+    id: params.id,
+    jobId: params.jobId,
+    status: "failed",
+    result: DEAD_WORKER_JOB_ERROR,
+    billedDuration: billMs,
+    maxAttempts: 1,
+  });
+  if (process.env.KV_TABLE) {
+    try {
+      const kvTable = new KeyValue(process.env.KV_TABLE);
+      await kvTable.remove({
+        repoId: "system",
+        keyId: `activeJob:${params.jobId}`,
+      });
+    } catch (err) {
+      console.error("finalizeStaleStartedWorkerJob: clear activeJob error", {
+        jobId: params.jobId,
+        err,
+      });
+    }
+  }
+  if (billMs > 0) {
+    await charge({
+      id: params.id,
+      billedDuration: billMs,
+      jobId: params.jobId,
+      chargeAuthToken: computeChargeAuthToken({
+        id: params.id,
+        jobId: params.jobId,
+        billedDuration: billMs,
+        isRecursive: false,
+      }),
+      isRecursive: false,
+    });
+  }
+  return true;
 }
